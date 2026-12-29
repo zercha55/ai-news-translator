@@ -91,23 +91,32 @@ def verify_deck(
     checker: CheckerMode = "auto",
     threshold: float = 0.55,
 ) -> VerificationResult:
-    """Verify every translated text region across an entire slide deck."""
-    checks: list[LineVerification] = []
-    for orig_slide, tr_slide in zip(original_slides, translated_slides):
-        for orig_reg, tr_reg in zip(orig_slide.regions, tr_slide.regions):
-            if orig_reg.is_small_badge or not orig_reg.text.strip():
-                continue
-            checks.append(
-                verify_line(
-                    original_text=orig_reg.text,
-                    translated_text=tr_reg.text,
-                    target_language=target_language,
-                    source_language=source_language,
-                    preserve_terms=preserve_terms,
-                    checker=checker,
-                    threshold=threshold,
-                )
-            )
+    """Verify every translated text region across an entire slide deck in parallel."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    pairs = [
+        (orig_reg.text, tr_reg.text)
+        for orig_slide, tr_slide in zip(original_slides, translated_slides)
+        for orig_reg, tr_reg in zip(orig_slide.regions, tr_slide.regions)
+        if not orig_reg.is_small_badge and orig_reg.text.strip()
+    ]
+
+    def _check(pair: tuple[str, str]) -> LineVerification:
+        return verify_line(
+            original_text=pair[0],
+            translated_text=pair[1],
+            target_language=target_language,
+            source_language=source_language,
+            preserve_terms=preserve_terms,
+            checker=checker,
+            threshold=threshold,
+        )
+
+    if len(pairs) <= 1:
+        checks = [_check(p) for p in pairs]
+    else:
+        with ThreadPoolExecutor(max_workers=min(6, len(pairs))) as pool:
+            checks = list(pool.map(_check, pairs))
 
     avg_score = round(sum(c.score for c in checks) / len(checks), 3) if checks else 1.0
     engines = sorted({c.secondary_engine for c in checks})
@@ -184,7 +193,7 @@ def _run_secondary_check(
         back = _try_mint_back(translated_text, dst, src)
         return sec, back, "wikimedia_mint"
 
-    # auto mode: use local Argos immediately if pair is already installed; otherwise use Wikimedia MinT (and fall back to Argos download)
+    # auto mode: use local Argos immediately if pair is already installed; otherwise use fast Wikimedia MinT
     if _argos_pair_installed(src, dst):
         sec = _argos_translate_one(original_text, src, dst, base_terms)
         back = _try_argos_back(translated_text, dst, src) or _try_mint_back(translated_text, dst, src)
@@ -195,9 +204,7 @@ def _run_secondary_check(
         back = _try_mint_back(translated_text, dst, src)
         return sec, back, "wikimedia_mint"
     except TranslationError:
-        sec = _argos_translate_one(original_text, src, dst, base_terms)
-        back = _try_argos_back(translated_text, dst, src)
-        return sec, back, "argos"
+        return "", None, "unavailable"
 
 
 def _argos_pair_installed(src: str, dst: str) -> bool:
@@ -264,7 +271,7 @@ def _mint_translate_one(text: str, src: str, dst: str, base_terms: list[str]) ->
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         return _restore(str(data["translation"]).strip(), p_map)
     except (urllib.error.URLError, KeyError, json.JSONDecodeError) as exc:

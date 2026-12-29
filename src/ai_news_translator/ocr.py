@@ -153,24 +153,48 @@ class _Line:
         return statistics.mean(w.conf for w in self.words)
 
 
+OCR_MAX_WIDTH = 960
+
+
 def _ocr_single_slide(index: int, filename: str, img_bytes: bytes, tesseract_bin: str) -> SlideRegions:
     with Image.open(io.BytesIO(img_bytes)) as im:
         img_w, img_h = im.size
+        scale = 1.0
+        if img_w > OCR_MAX_WIDTH:
+            scale = img_w / float(OCR_MAX_WIDTH)
+            ocr_im = im.convert("RGB").resize((OCR_MAX_WIDTH, max(1, int(round(img_h / scale)))), Image.Resampling.BILINEAR)
+        else:
+            ocr_im = im.convert("RGB")
 
-    suffix = Path(filename).suffix or ".png"
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
-        tmp.write(img_bytes)
-        tmp.flush()
+    ocr_w, ocr_h = ocr_im.size
+    env = {**os.environ, "OMP_THREAD_LIMIT": "1"}
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmp:
+        ocr_im.save(tmp.name, format="PNG")
         proc = subprocess.run(
             [tesseract_bin, tmp.name, "stdout", "tsv"],
             capture_output=True,
             text=True,
+            env=env,
+            timeout=25,
             check=False,
         )
     if proc.returncode != 0:
         raise OcrError(f"Tesseract failed on slide {index}: {proc.stderr.strip()}")
 
-    words = _parse_tsv(proc.stdout, img_w, img_h)
+    words = _parse_tsv(proc.stdout, ocr_w, ocr_h)
+    if scale != 1.0:
+        words = [
+            _Word(
+                x0=int(round(w.x0 * scale)),
+                y0=int(round(w.y0 * scale)),
+                x1=int(round(w.x1 * scale)),
+                y1=int(round(w.y1 * scale)),
+                conf=w.conf,
+                text=w.text,
+            )
+            for w in words
+        ]
     regions = _group_words_into_regions(words, img_w, img_h)
     return SlideRegions(index=index, regions=regions)
 
