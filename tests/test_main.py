@@ -30,7 +30,8 @@ class TestMain(unittest.TestCase):
     def test_render_index_html(self) -> None:
         html = render_index_html()
         self.assertIn("AI News Translator", html)
-        self.assertIn("/api/hello", html)
+        self.assertIn("/api/translate/upload", html)
+        self.assertIn("/api/translate/slides", html)
 
 
 if __name__ == "__main__":
