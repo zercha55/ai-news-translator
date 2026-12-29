@@ -1,0 +1,144 @@
+"""Focused unit and integration tests for AI News Translator."""
+
+from __future__ import annotations
+
+import io
+import os
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+from PIL import Image, ImageDraw, ImageFont
+
+from ai_news_translator.font_matcher import match_region_font
+from ai_news_translator.instagram import (
+    InstagramFetchError,
+    fetch_from_graph_api,
+    parse_shortcode,
+)
+from ai_news_translator.models import SlideRegions, TextRegion, TranslateOptions
+from ai_news_translator.ocr import (
+    OcrError,
+    load_images_from_folder,
+    load_images_from_uploads,
+    natural_sort_key,
+)
+from ai_news_translator.pipeline import translate_images
+from ai_news_translator.renderer import render_slide_in_place
+from ai_news_translator.translator import _protect, _restore
+
+
+class TestAiNewsTranslator(unittest.TestCase):
+    def test_natural_numeric_slide_ordering(self) -> None:
+        names = ["10.png", "2.png", "1.png", "11.png", "3.png"]
+        self.assertEqual(sorted(names, key=natural_sort_key), ["1.png", "2.png", "3.png", "10.png", "11.png"])
+
+    def test_folder_and_zip_image_loading(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            folder = Path(tmpdir)
+            for name in ["10.png", "2.png", "1.png", ".DS_Store", "notes.txt"]:
+                (folder / name).write_bytes(b"img")
+            loaded = load_images_from_folder(folder)
+            self.assertEqual([n for n, _ in loaded], ["1.png", "2.png", "10.png"])
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("slides/10.png", b"a")
+            zf.writestr("slides/2.png", b"b")
+            zf.writestr("slides/1.png", b"c")
+            zf.writestr("__MACOSX/slides/._1.png", b"junk")
+        loaded_zip = load_images_from_uploads([("slides.zip", buf.getvalue())])
+        self.assertEqual([n for n, _ in loaded_zip], ["1.png", "2.png", "10.png"])
+
+    def test_rejects_non_image_uploads(self) -> None:
+        with self.assertRaises(OcrError):
+            load_images_from_uploads([("notes.docx", b"invalid")])
+
+    def test_brand_term_protection_roundtrip(self) -> None:
+        protected, mapping = _protect("Google Gemini 4 and OpenAI LLM", ["Google", "Gemini", "OpenAI", "LLM"])
+        self.assertNotIn("Gemini", protected)
+        self.assertEqual(_restore(protected, mapping), "Google Gemini 4 and OpenAI LLM")
+
+    def test_visual_font_matcher_distinguishes_bold_sans_and_serif(self) -> None:
+        for path, expect_bold in [
+            ("/usr/share/fonts/opentype/inter/Inter-Black.otf", True),
+            ("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf", False),
+        ]:
+            if not Path(path).is_file():
+                continue
+            im = Image.new("RGB", (600, 140), (0, 0, 0))
+            ImageDraw.Draw(im).text((40, 30), "GEMINI", font=ImageFont.truetype(path, 64), fill=(255, 255, 255))
+            bbox = im.getbbox()
+            self.assertIsNotNone(bbox)
+            match = match_region_font(im, [(bbox, "GEMINI")], (0, 0, 0), (255, 255, 255))
+            self.assertGreater(match.score, 0.55)
+            self.assertEqual(match.is_bold, expect_bold)
+
+    def test_in_place_renderer_dark_and_light_slides(self) -> None:
+        for bg, fg in [((10, 10, 15), (255, 255, 255)), ((245, 245, 245), (15, 20, 30))]:
+            base = Image.new("RGB", (600, 800), bg)
+            ImageDraw.Draw(base).rectangle([(120, 520), (480, 560)], fill=fg)
+            buf = io.BytesIO()
+            base.save(buf, format="PNG")
+
+            slide = SlideRegions(
+                index=1,
+                regions=[
+                    TextRegion(
+                        bbox=(100, 500, 500, 580),
+                        text="HOLA MUNDO",
+                        font_height=42,
+                        align="center",
+                        is_all_caps=True,
+                    )
+                ],
+            )
+            out_png = render_slide_in_place(buf.getvalue(), slide, TranslateOptions(target_language="Spanish"))
+            with Image.open(io.BytesIO(out_png)) as out_im:
+                self.assertEqual(out_im.size, (600, 800))
+                self.assertEqual(out_im.getpixel((40, 40)), bg)
+
+    def test_batch_pipeline_extracts_once_and_writes_language_folders(self) -> None:
+        base = Image.new("RGB", (400, 500), (0, 0, 0))
+        buf = io.BytesIO()
+        base.save(buf, format="PNG")
+        img_bytes = buf.getvalue()
+
+        fake_extracted = [
+            SlideRegions(
+                index=1,
+                regions=[TextRegion(bbox=(40, 300, 360, 380), text="HELLO WORLD", font_height=36, is_all_caps=True)],
+            )
+        ]
+
+        def _fake_translate(slides: list[SlideRegions], opts: TranslateOptions):
+            out = [SlideRegions(index=1, regions=[slides[0].regions[0].model_copy(update={"text": f"[{opts.target_language}]"})])]
+            return out, "google_free"
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            mock.patch("ai_news_translator.pipeline.extract_slides_parallel", return_value=fake_extracted) as ocr_mock,
+            mock.patch("ai_news_translator.pipeline.translate_deck", side_effect=_fake_translate),
+        ):
+            batch = translate_images(
+                files=[("1.png", img_bytes)],
+                target_languages=["Spanish", "French", "Japanese"],
+                jobs_dir=Path(tmpdir),
+            )
+            self.assertEqual(ocr_mock.call_count, 1)
+            self.assertEqual(len(batch.results), 3)
+            with zipfile.ZipFile(Path(tmpdir) / batch.batch_id / "batch.zip", "r") as zf:
+                self.assertEqual(sorted(zf.namelist()), ["es/slide_01.png", "fr/slide_01.png", "ja/slide_01.png"])
+
+    def test_instagram_shortcode_and_missing_token(self) -> None:
+        self.assertEqual(parse_shortcode("https://www.instagram.com/p/C9AbCdEf123/"), "C9AbCdEf123")
+        self.assertEqual(parse_shortcode("https://www.instagram.com/evolving.ai/p/XYZ123/"), "XYZ123")
+        with mock.patch.dict(os.environ, {"INSTAGRAM_ACCESS_TOKEN": ""}, clear=False):
+            with self.assertRaises(InstagramFetchError):
+                fetch_from_graph_api("17890000000")
+
+
+if __name__ == "__main__":
+    unittest.main()

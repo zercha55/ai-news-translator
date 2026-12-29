@@ -1,3 +1,3 @@
-"""AI News Translator backend package."""
+"""AI News Translator — 100% free in-place slideshow translator."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
