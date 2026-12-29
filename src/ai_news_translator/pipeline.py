@@ -9,7 +9,9 @@ import uuid
 import zipfile
 from pathlib import Path
 
-from ai_news_translator.extractor import extract_slides_from_uploads
+from PIL import Image
+
+from ai_news_translator.extractor import extract_uploads
 from ai_news_translator.formatter import reformat_pptx_bytes, render_deck_zip
 from ai_news_translator.models import (
     BatchPipelineResult,
@@ -29,6 +31,7 @@ def run_slide_pipeline(
     slides: list[SlideContent],
     params: TranslationParams,
     original_pptx: bytes | None = None,
+    source_images: list[bytes] | None = None,
     jobs_dir: Path = DEFAULT_JOBS_DIR,
 ) -> PipelineResult:
     """Translate structured slides and render social-media outputs into a job directory."""
@@ -39,10 +42,20 @@ def run_slide_pipeline(
     job_dir = jobs_dir / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
 
-    rendered_pngs, zip_bytes = render_deck_zip(translated_slides, params)
+    rendered_pngs, zip_bytes = render_deck_zip(
+        translated_slides,
+        params,
+        source_images=source_images,
+    )
     for filename, png_bytes in rendered_pngs:
         (job_dir / filename).write_bytes(png_bytes)
     (job_dir / "slides.zip").write_bytes(zip_bytes)
+
+    if rendered_pngs:
+        with Image.open(io.BytesIO(rendered_pngs[0][1])) as first_img:
+            dimensions = first_img.size
+    else:
+        dimensions = params.platform.dimensions
 
     pptx_download_url: str | None = None
     if original_pptx is not None and params.output_format in {"pptx", "both"}:
@@ -69,7 +82,7 @@ def run_slide_pipeline(
         platform=params.platform,
         theme=params.theme,
         tone=params.tone,
-        dimensions=params.platform.dimensions,
+        dimensions=dimensions,
         slide_count=len(rendered_records),
         slides=rendered_records,
         zip_download_url=f"/api/jobs/{job_id}/download.zip",
@@ -83,11 +96,12 @@ def run_upload_pipeline(
     jobs_dir: Path = DEFAULT_JOBS_DIR,
 ) -> PipelineResult:
     """Run Extract -> Translate -> Reformat on uploaded slideshow files."""
-    slides, original_pptx = extract_slides_from_uploads(files)
+    extracted = extract_uploads(files)
     return run_slide_pipeline(
-        slides=slides,
+        slides=extracted.slides,
         params=params,
-        original_pptx=original_pptx,
+        original_pptx=extracted.original_pptx,
+        source_images=extracted.source_images,
         jobs_dir=jobs_dir,
     )
 
@@ -97,13 +111,10 @@ def run_batch_slide_pipeline(
     target_languages: list[str],
     base_params: TranslationParams,
     original_pptx: bytes | None = None,
+    source_images: list[bytes] | None = None,
     jobs_dir: Path = DEFAULT_JOBS_DIR,
 ) -> BatchPipelineResult:
-    """Translate an already-extracted slide deck into multiple target languages in one batch.
-
-    Extracts once, renders each language into its own job + folder inside `batch.zip`
-    (e.g. `es/slide_01.png`, `fr/slide_01.png`, `ja/slide_01.png`).
-    """
+    """Translate an already-extracted slide deck into multiple target languages in one batch."""
     cleaned_langs = [lang.strip() for lang in target_languages if lang.strip()]
     if not cleaned_langs:
         raise ValueError("Provide at least one target language.")
@@ -123,6 +134,7 @@ def run_batch_slide_pipeline(
                 slides=slides,
                 params=lang_params,
                 original_pptx=original_pptx,
+                source_images=source_images,
                 jobs_dir=jobs_dir,
             )
             results.append(res)
@@ -157,11 +169,12 @@ def run_batch_upload_pipeline(
     jobs_dir: Path = DEFAULT_JOBS_DIR,
 ) -> BatchPipelineResult:
     """Extract slides once from uploaded files and translate/reformat for many target languages."""
-    slides, original_pptx = extract_slides_from_uploads(files)
+    extracted = extract_uploads(files)
     return run_batch_slide_pipeline(
-        slides=slides,
+        slides=extracted.slides,
         target_languages=target_languages,
         base_params=base_params,
-        original_pptx=original_pptx,
+        original_pptx=extracted.original_pptx,
+        source_images=extracted.source_images,
         jobs_dir=jobs_dir,
     )

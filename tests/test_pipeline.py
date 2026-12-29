@@ -248,6 +248,39 @@ class TestSlideshowPipeline(unittest.TestCase):
             with self.assertRaises(InstagramFetchError):
                 fetch_carousel_from_graph_api("17890000000000")
 
+    def test_in_place_renderer_adapts_to_dark_and_light_slides(self) -> None:
+        from ai_news_translator.formatter import render_in_place_slide_png
+        from ai_news_translator.models import TextRegion
+
+        for bg_rgb, fg_rgb in [((10, 10, 15), (255, 255, 255)), ((245, 245, 245), (20, 20, 25))]:
+            base = Image.new("RGB", (600, 800), bg_rgb)
+            # Draw a contrasting block to simulate original text pixels inside the region
+            for x in range(120, 480, 4):
+                for y in range(520, 560, 4):
+                    base.putpixel((x, y), fg_rgb)
+            buf = io.BytesIO()
+            base.save(buf, format="PNG")
+
+            slide = SlideContent(
+                index=1,
+                headline="HOLA MUNDO",
+                regions=[
+                    TextRegion(
+                        bbox=(100, 500, 500, 580),
+                        text="HOLA MUNDO",
+                        font_height=42,
+                        align="center",
+                        is_all_caps=True,
+                    )
+                ],
+            )
+            params = TranslationParams(target_language="Spanish", translator_provider="demo")
+            out_png = render_in_place_slide_png(buf.getvalue(), slide, params)
+            with Image.open(io.BytesIO(out_png)) as result_img:
+                self.assertEqual(result_img.size, (600, 800))
+                # Top non-text area must remain untouched
+                self.assertEqual(result_img.getpixel((50, 50)), bg_rgb)
+
     def test_unsupported_upload_raises_extraction_error(self) -> None:
         with self.assertRaises(ExtractionError):
             extract_slides_from_uploads([("notes.docx", b"not-supported")])

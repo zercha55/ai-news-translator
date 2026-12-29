@@ -43,6 +43,23 @@ class TonePreset(str, Enum):
     PROFESSIONAL = "professional"
 
 
+class TextRegion(BaseModel):
+    """A grouped text block detected on an original slide image with its bounding box."""
+
+    bbox: tuple[int, int, int, int] = Field(
+        ...,
+        description="Bounding box (x0, y0, x1, y1) in original image pixels.",
+    )
+    text: str = Field(..., description="Full merged text of this visual region.")
+    font_height: int = Field(default=36, ge=8, description="Estimated original line height in px.")
+    align: Literal["left", "center"] = Field(default="center")
+    is_all_caps: bool = Field(default=False)
+    is_small_badge: bool = Field(
+        default=False,
+        description="True for small header logos/watermarks above the main headline.",
+    )
+
+
 class SlideContent(BaseModel):
     """Structured text extracted from (or translated for) a single slide."""
 
@@ -55,6 +72,10 @@ class SlideContent(BaseModel):
     footer_note: str | None = Field(
         default=None,
         description="Optional source attribution or small callout at the bottom.",
+    )
+    regions: list[TextRegion] = Field(
+        default_factory=list,
+        description="Optional pixel-level text regions for in-place image translation.",
     )
 
 
@@ -76,7 +97,7 @@ class TranslationParams(BaseModel):
     )
     theme: ThemePreset = Field(
         default=ThemePreset.DARK_EDITORIAL,
-        description="Visual theme for the reformatted carousel slides.",
+        description="Visual theme for card-mode slides.",
     )
     tone: TonePreset = Field(
         default=TonePreset.SOCIAL_NEWS,
@@ -84,19 +105,23 @@ class TranslationParams(BaseModel):
     )
     brand_handle: str | None = Field(
         default=None,
-        description="Optional social handle rendered in the slide footer (e.g. '@ainews').",
+        description="Optional social handle (replaces small source badge or appears in footer).",
     )
     preserve_terms: list[str] = Field(
         default_factory=list,
-        description="Brand names or AI acronyms kept untranslated (e.g. ['OpenAI', 'LLM']).",
+        description="Extra brand names or AI acronyms kept untranslated.",
     )
     output_format: Literal["png_zip", "pptx", "both"] = Field(
         default="png_zip",
         description="Output artifact type (social PNG carousel ZIP, translated PPTX, or both).",
     )
+    render_mode: Literal["auto", "in_place", "card"] = Field(
+        default="auto",
+        description="'auto' edits original slide images in-place when images are uploaded, or renders cards for text/PPTX.",
+    )
     translator_provider: Literal["auto", "gemini", "openai", "google_free", "argos", "demo"] = Field(
         default="auto",
-        description="Translation provider override ('auto' picks Gemini/OpenAI if configured, else demo).",
+        description="Translation provider override ('auto' picks Gemini/OpenAI if set, else free Google Translate + Argos).",
     )
 
     @field_validator("target_language")

@@ -105,13 +105,46 @@ def resolve_language_code(language: str) -> str:
     return cleaned or "TR"
 
 
+DEFAULT_PRESERVE_TERMS: tuple[str, ...] = (
+    "Google",
+    "Gemini",
+    "OpenAI",
+    "ChatGPT",
+    "Claude",
+    "Anthropic",
+    "Meta",
+    "Llama",
+    "NVIDIA",
+    "Microsoft",
+    "Apple",
+    "DeepSeek",
+    "Perplexity",
+    "Grok",
+    "xAI",
+    "Mistral",
+    "LLM",
+    "AGI",
+)
+
+
+def _effective_preserve_terms(user_terms: list[str]) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for term in [*user_terms, *DEFAULT_PRESERVE_TERMS]:
+        key = term.strip().lower()
+        if key and key not in seen:
+            seen.add(key)
+            merged.append(term.strip())
+    return merged
+
+
 def _protect_terms(text: str, preserve_terms: list[str]) -> tuple[str, dict[str, str]]:
     """Replace brand/AI terms with safe tokens before machine translation."""
     placeholders: dict[str, str] = {}
     protected = text
     for i, term in enumerate(sorted(preserve_terms, key=len, reverse=True)):
         token = f"ZXQTERM{i}ZXQ"
-        pattern = re.compile(re.escape(term), re.IGNORECASE)
+        pattern = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE)
         if pattern.search(protected):
             protected = pattern.sub(token, protected)
             placeholders[token] = term
@@ -125,11 +158,18 @@ def _restore_terms(text: str, placeholders: dict[str, str]) -> str:
     return restored
 
 
+def _apply_case_style(original: str, translated: str, force_upper: bool = False) -> str:
+    letters = [ch for ch in original if ch.isalpha()]
+    if force_upper or (letters and all(ch.isupper() for ch in letters)):
+        return translated.upper()
+    return translated
+
+
 class FreeGoogleTranslator:
     """No-API-key translator using the free Google Translate web endpoint.
 
-    Batches all lines of a deck into a single request per target language to
-    minimize request count and avoid rate limits.
+    Batches all lines/regions of a deck into a single request per target language
+    to minimize request count and avoid rate limits.
     """
 
     provider_name = "google_free"
@@ -142,32 +182,56 @@ class FreeGoogleTranslator:
     ) -> list[SlideContent]:
         src = resolve_iso_language(params.source_language)
         dst = resolve_iso_language(params.target_language)
+        preserve = _effective_preserve_terms(params.preserve_terms)
 
         flat_lines: list[str] = []
-        slots: list[tuple[int, str, int]] = []
+        slots: list[tuple[int, str, int, bool]] = []
         for s_idx, slide in enumerate(slides):
             flat_lines.append(slide.headline)
-            slots.append((s_idx, "headline", 0))
+            slots.append((s_idx, "headline", 0, False))
             for b_idx, line in enumerate(slide.body_lines):
                 flat_lines.append(line)
-                slots.append((s_idx, "body", b_idx))
+                slots.append((s_idx, "body", b_idx, False))
             if slide.footer_note:
                 flat_lines.append(slide.footer_note)
-                slots.append((s_idx, "footer", 0))
+                slots.append((s_idx, "footer", 0, False))
+            for r_idx, region in enumerate(slide.regions):
+                if region.is_small_badge:
+                    continue
+                flat_lines.append(region.text)
+                slots.append((s_idx, "region", r_idx, region.is_all_caps))
 
-        translated_lines = self._translate_lines(flat_lines, src, dst, params.preserve_terms)
+        # Translate sentence-cased copy for ALL-CAPS inputs so Google Translate parses grammar accurately
+        normalized_inputs = [
+            line.capitalize() if (all(ch.isupper() for ch in line if ch.isalpha()) and len(line.split()) >= 2) else line
+            for line in flat_lines
+        ]
+        translated_lines = self._translate_lines(normalized_inputs, src, dst, preserve)
 
         headlines = [s.headline for s in slides]
         bodies = [list(s.body_lines) for s in slides]
         footers = [s.footer_note for s in slides]
+        regions_list = [list(s.regions) for s in slides]
 
-        for (s_idx, kind, item_idx), translated in zip(slots, translated_lines):
+        for (s_idx, kind, item_idx, force_upper), orig, translated in zip(slots, flat_lines, translated_lines):
+            styled = _apply_case_style(orig, translated, force_upper=force_upper)
             if kind == "headline":
-                headlines[s_idx] = translated
+                headlines[s_idx] = styled
             elif kind == "body":
-                bodies[s_idx][item_idx] = translated
+                bodies[s_idx][item_idx] = styled
             elif kind == "footer":
-                footers[s_idx] = translated
+                footers[s_idx] = styled
+            elif kind == "region":
+                regions_list[s_idx][item_idx] = regions_list[s_idx][item_idx].model_copy(
+                    update={"text": styled}
+                )
+
+        # Replace small source brand badge with user's brand_handle if provided
+        for s_idx, regs in enumerate(regions_list):
+            for r_idx, reg in enumerate(regs):
+                if reg.is_small_badge:
+                    new_text = params.brand_handle.upper() if params.brand_handle else ""
+                    regions_list[s_idx][r_idx] = reg.model_copy(update={"text": new_text})
 
         return [
             SlideContent(
@@ -175,6 +239,7 @@ class FreeGoogleTranslator:
                 headline=headlines[i],
                 body_lines=bodies[i],
                 footer_note=footers[i],
+                regions=regions_list[i],
             )
             for i, slide in enumerate(slides)
         ]
@@ -257,26 +322,43 @@ class ArgosTranslator:
         if src == "auto":
             src = "en"
         dst = resolve_iso_language(params.target_language).split("-", 1)[0]
+        preserve = _effective_preserve_terms(params.preserve_terms)
 
         if src == dst:
             return slides
 
         self._ensure_language_package(argos_pkg, argos_tr, src, dst)
 
-        def _tr(text: str) -> str:
-            protected, p_map = _protect_terms(text, params.preserve_terms)
-            translated = argos_tr.translate(protected, src, dst)
-            return _restore_terms(translated, p_map)
-
-        return [
-            SlideContent(
-                index=slide.index,
-                headline=_tr(slide.headline),
-                body_lines=[_tr(line) for line in slide.body_lines],
-                footer_note=_tr(slide.footer_note) if slide.footer_note else None,
+        def _tr(text: str, force_upper: bool = False) -> str:
+            norm = (
+                text.capitalize()
+                if (all(ch.isupper() for ch in text if ch.isalpha()) and len(text.split()) >= 2)
+                else text
             )
-            for slide in slides
-        ]
+            protected, p_map = _protect_terms(norm, preserve)
+            translated = argos_tr.translate(protected, src, dst)
+            return _apply_case_style(text, _restore_terms(translated, p_map), force_upper=force_upper)
+
+        out: list[SlideContent] = []
+        for slide in slides:
+            new_regions = []
+            for reg in slide.regions:
+                if reg.is_small_badge:
+                    new_text = params.brand_handle.upper() if params.brand_handle else ""
+                else:
+                    new_text = _tr(reg.text, force_upper=reg.is_all_caps)
+                new_regions.append(reg.model_copy(update={"text": new_text}))
+
+            out.append(
+                SlideContent(
+                    index=slide.index,
+                    headline=_tr(slide.headline),
+                    body_lines=[_tr(line) for line in slide.body_lines],
+                    footer_note=_tr(slide.footer_note) if slide.footer_note else None,
+                    regions=new_regions,
+                )
+            )
+        return out
 
     def _ensure_language_package(self, argos_pkg, argos_tr, src: str, dst: str) -> None:
         installed = argos_tr.get_installed_languages()

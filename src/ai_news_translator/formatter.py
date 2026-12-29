@@ -4,15 +4,22 @@ from __future__ import annotations
 
 import io
 import re
+import statistics
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from ai_news_translator.extractor import DRAWINGML_NS, SLIDE_XML_PATTERN
-from ai_news_translator.models import PlatformPreset, SlideContent, ThemePreset, TranslationParams
+from ai_news_translator.models import (
+    PlatformPreset,
+    SlideContent,
+    TextRegion,
+    ThemePreset,
+    TranslationParams,
+)
 from ai_news_translator.translator import resolve_language_code
 
 LATIN_BOLD_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
@@ -181,16 +188,304 @@ def render_slide_png(
     return buf.getvalue()
 
 
+def render_in_place_slide_png(
+    source_image_bytes: bytes,
+    slide: SlideContent,
+    params: TranslationParams,
+) -> bytes:
+    """Replace detected text regions directly on the original slide image cleanly.
+
+    Dynamically samples surrounding background colors (including vertical gradients)
+    and foreground text colors for every detected region—no hardcoded layouts.
+    """
+    with Image.open(io.BytesIO(source_image_bytes)) as src_im:
+        original = src_im.convert("RGB")
+    img_w, img_h = original.size
+    canvas = original.copy()
+
+    if not slide.regions:
+        buf = io.BytesIO()
+        canvas.save(buf, format="PNG", optimize=True)
+        return buf.getvalue()
+
+    lang_tag = resolve_language_code(params.target_language)
+    regions_sorted = sorted(slide.regions, key=lambda r: (r.bbox[1], r.bbox[0]))
+
+    # Step 1: Sample original text/background colors and seamlessly erase each region
+    region_styles: list[tuple[TextRegion, tuple[int, int, int], tuple[int, int, int]]] = []
+    for region in regions_sorted:
+        bg_rgb = _sample_region_background(original, region.bbox)
+        fg_rgb = _sample_region_text_color(original, region.bbox, bg_rgb)
+        region_styles.append((region, bg_rgb, fg_rgb))
+
+        # Only erase a small source badge if we're replacing it with a handle or clearing it
+        _erase_region_smoothly(canvas, original, region.bbox, region.font_height)
+
+    # Step 2: Draw translated text into each detected region with auto-fit sizing
+    draw = ImageDraw.Draw(canvas)
+    safe_margin_x = max(24, int(img_w * 0.045))
+
+    for idx, (region, _, fg_rgb) in enumerate(region_styles):
+        text = region.text.strip()
+        if not text:
+            continue
+
+        x0, y0, x1, y1 = region.bbox
+        box_w = max(40, x1 - x0)
+        box_h = max(20, y1 - y0)
+
+        # Compute non-overlapping vertical headroom up to next region
+        next_y0 = regions_sorted[idx + 1].bbox[1] - 12 if idx + 1 < len(regions_sorted) else img_h - 16
+        max_h = max(box_h, min(int(box_h * 1.18), max(box_h, next_y0 - y0)))
+
+        # Compute target horizontal bounds preserving centered vs left-aligned layout
+        if region.align == "center":
+            if box_w >= img_w * 0.45:
+                draw_x0 = safe_margin_x
+                draw_w = img_w - (safe_margin_x * 2)
+            else:
+                expanded_w = min(img_w - (safe_margin_x * 2), max(box_w + region.font_height * 4, int(box_w * 1.35)))
+                center_x = (x0 + x1) // 2
+                draw_x0 = max(safe_margin_x, min(img_w - safe_margin_x - expanded_w, center_x - expanded_w // 2))
+                draw_w = expanded_w
+        else:
+            draw_x0 = max(safe_margin_x, x0)
+            draw_w = max(box_w, img_w - safe_margin_x - draw_x0)
+
+        use_cjk = bool(CJK_PATTERN.search(text)) or lang_tag in {"JA", "KO", "ZH"}
+        _draw_fitted_region_text(
+            draw=draw,
+            text=text,
+            x0=draw_x0,
+            y0=y0,
+            box_w=draw_w,
+            box_h=box_h,
+            max_h=max_h,
+            orig_font_h=region.font_height,
+            align=region.align,
+            color=fg_rgb,
+            use_cjk=use_cjk,
+        )
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def _sample_region_background(image: Image.Image, bbox: tuple[int, int, int, int]) -> tuple[int, int, int]:
+    """Estimate background color around a bounding box using perimeter pixel medians."""
+    img_w, img_h = image.size
+    x0, y0, x1, y1 = bbox
+    pixels = image.load()
+    samples: list[tuple[int, int, int]] = []
+
+    top_y = max(0, y0 - 8)
+    bot_y = min(img_h - 1, y1 + 8)
+    step_x = max(1, (x1 - x0) // 24)
+    for x in range(max(0, x0 - 6), min(img_w, x1 + 6), step_x):
+        samples.append(pixels[x, top_y])
+        samples.append(pixels[x, bot_y])
+
+    left_x = max(0, x0 - 8)
+    right_x = min(img_w - 1, x1 + 8)
+    step_y = max(1, (y1 - y0) // 16)
+    for y in range(max(0, y0), min(img_h, y1), step_y):
+        samples.append(pixels[left_x, y])
+        samples.append(pixels[right_x, y])
+
+    if not samples:
+        return (0, 0, 0)
+    return (
+        int(statistics.median(p[0] for p in samples)),
+        int(statistics.median(p[1] for p in samples)),
+        int(statistics.median(p[2] for p in samples)),
+    )
+
+
+def _sample_region_text_color(
+    image: Image.Image,
+    bbox: tuple[int, int, int, int],
+    bg_rgb: tuple[int, int, int],
+) -> tuple[int, int, int]:
+    """Detect the dominant foreground text color inside bbox by distance from bg_rgb."""
+    img_w, img_h = image.size
+    x0, y0, x1, y1 = bbox
+    pixels = image.load()
+    step_x = max(1, (x1 - x0) // 40)
+    step_y = max(1, (y1 - y0) // 24)
+
+    scored: list[tuple[int, tuple[int, int, int]]] = []
+    for y in range(max(0, y0), min(img_h, y1), step_y):
+        for x in range(max(0, x0), min(img_w, x1), step_x):
+            rgb = pixels[x, y]
+            dist = abs(rgb[0] - bg_rgb[0]) + abs(rgb[1] - bg_rgb[1]) + abs(rgb[2] - bg_rgb[2])
+            scored.append((dist, rgb))
+
+    if not scored:
+        return (255, 255, 255)
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    top_count = max(1, len(scored) // 8)
+    top_pixels = [rgb for _, rgb in scored[:top_count]]
+    fg = (
+        int(statistics.median(p[0] for p in top_pixels)),
+        int(statistics.median(p[1] for p in top_pixels)),
+        int(statistics.median(p[2] for p in top_pixels)),
+    )
+    # Guarantee clear readability if contrast was noisy
+    contrast = abs(fg[0] - bg_rgb[0]) + abs(fg[1] - bg_rgb[1]) + abs(fg[2] - bg_rgb[2])
+    if contrast < 180:
+        bg_luma = 0.299 * bg_rgb[0] + 0.587 * bg_rgb[1] + 0.114 * bg_rgb[2]
+        return (255, 255, 255) if bg_luma < 128 else (15, 23, 42)
+    return fg
+
+
+def _erase_region_smoothly(
+    canvas: Image.Image,
+    original: Image.Image,
+    bbox: tuple[int, int, int, int],
+    font_height: int,
+) -> None:
+    """Erase text in bbox via outlier-resistant per-column gradient interpolation + feathering."""
+    img_w, img_h = canvas.size
+    core_pad_x = max(6, int(font_height * 0.16))
+    core_pad_y = max(6, int(font_height * 0.16))
+    feather = max(4, min(14, font_height // 4))
+
+    ex0 = max(0, bbox[0] - core_pad_x - feather)
+    ey0 = max(0, bbox[1] - core_pad_y - feather)
+    ex1 = min(img_w, bbox[2] + core_pad_x + feather)
+    ey1 = min(img_h, bbox[3] + core_pad_y + feather)
+    patch_w = max(1, ex1 - ex0)
+    patch_h = max(1, ey1 - ey0)
+
+    # Sample from canvas (after prior badges/regions are cleaned) to avoid bleeding neighbor text
+    src_px = canvas.load()
+    top_y = max(0, ey0 - 1)
+    bot_y = min(img_h - 1, ey1 + 1)
+
+    raw_top: list[tuple[int, int, int]] = []
+    raw_bot: list[tuple[int, int, int]] = []
+    for local_x in range(patch_w):
+        gx = ex0 + local_x
+        t_samples = [src_px[gx, max(0, top_y - dy)] for dy in range(0, 4)]
+        b_samples = [src_px[gx, min(img_h - 1, bot_y + dy)] for dy in range(0, 4)]
+        raw_top.append(tuple(int(statistics.median(p[c] for p in t_samples)) for c in range(3)))
+        raw_bot.append(tuple(int(statistics.median(p[c] for p in b_samples)) for c in range(3)))
+
+    # Suppress narrow outlier spikes (e.g. thin divider lines or adjacent strokes) so they never streak
+    def _clean_strip(strip: list[tuple[int, int, int]]) -> list[tuple[int, int, int]]:
+        med = tuple(int(statistics.median(p[c] for p in strip)) for c in range(3))
+        cleaned: list[tuple[int, int, int]] = []
+        for rgb in strip:
+            dist = abs(rgb[0] - med[0]) + abs(rgb[1] - med[1]) + abs(rgb[2] - med[2])
+            cleaned.append(med if dist > 90 else rgb)
+        return cleaned
+
+    top_strip = _clean_strip(raw_top)
+    bot_strip = _clean_strip(raw_bot)
+
+    patch = Image.new("RGB", (patch_w, patch_h))
+    patch_px = patch.load()
+    denom = max(1, patch_h - 1)
+    for local_y in range(patch_h):
+        ratio = local_y / denom
+        inv = 1.0 - ratio
+        for local_x in range(patch_w):
+            t_rgb = top_strip[local_x]
+            b_rgb = bot_strip[local_x]
+            patch_px[local_x, local_y] = (
+                int(t_rgb[0] * inv + b_rgb[0] * ratio),
+                int(t_rgb[1] * inv + b_rgb[1] * ratio),
+                int(t_rgb[2] * inv + b_rgb[2] * ratio),
+            )
+
+    # Keep 100% opacity across the entire text bbox + core_pad; feather strictly in the outer border
+    mask = Image.new("L", (patch_w, patch_h), 0)
+    mask_draw = ImageDraw.Draw(mask)
+    inner_x0 = max(0, (bbox[0] - core_pad_x) - ex0)
+    inner_y0 = max(0, (bbox[1] - core_pad_y) - ey0)
+    inner_x1 = min(patch_w, (bbox[2] + core_pad_x) - ex0)
+    inner_y1 = min(patch_h, (bbox[3] + core_pad_y) - ey0)
+    mask_draw.rectangle([(inner_x0, inner_y0), (inner_x1, inner_y1)], fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(radius=max(2, feather // 2)))
+
+    # Re-solidify the exact text bbox inside the mask so zero ghost pixels survive
+    mask_draw = ImageDraw.Draw(mask)
+    core_x0 = max(0, (bbox[0] - 2) - ex0)
+    core_y0 = max(0, (bbox[1] - 2) - ey0)
+    core_x1 = min(patch_w, (bbox[2] + 2) - ex0)
+    core_y1 = min(patch_h, (bbox[3] + 2) - ey0)
+    mask_draw.rectangle([(core_x0, core_y0), (core_x1, core_y1)], fill=255)
+
+    canvas.paste(patch, (ex0, ey0), mask)
+
+
+def _draw_fitted_region_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    x0: int,
+    y0: int,
+    box_w: int,
+    box_h: int,
+    max_h: int,
+    orig_font_h: int,
+    align: str,
+    color: tuple[int, int, int],
+    use_cjk: bool,
+) -> None:
+    """Wrap and auto-size translated text to fit naturally inside its original image box."""
+    # Start slightly above measured capital height so rendered cap-height matches the original font
+    start_size = max(16, int(orig_font_h * 1.18))
+    min_size = max(12, int(orig_font_h * 0.45))
+
+    chosen_font = _load_font(start_size, bold=True, use_cjk=use_cjk)
+    chosen_lines = [text]
+    chosen_line_h = int(start_size * 1.22)
+
+    size = start_size
+    while size >= min_size:
+        font = _load_font(size, bold=True, use_cjk=use_cjk)
+        lines = _wrap_text(draw, text, font, box_w)
+        line_h = int(size * 1.24)
+        total_h = len(lines) * line_h
+        chosen_font, chosen_lines, chosen_line_h = font, lines, line_h
+        if total_h <= max_h:
+            break
+        size = max(min_size - 1, int(size * 0.92) if size > min_size else min_size - 1)
+
+    total_h = len(chosen_lines) * chosen_line_h
+    # Vertically center within original box (or grow slightly downward if max_h > box_h)
+    target_h = max(box_h, min(max_h, total_h))
+    cursor_y = y0 + max(0, (target_h - total_h) // 2)
+
+    for line in chosen_lines:
+        line_w = _text_width(draw, line, chosen_font)
+        draw_x = x0 + max(0, (box_w - line_w) // 2) if align == "center" else x0
+        draw.text((draw_x, cursor_y), line, font=chosen_font, fill=color)
+        cursor_y += chosen_line_h
+
+
 def render_deck_zip(
     slides: list[SlideContent],
     params: TranslationParams,
+    source_images: list[bytes] | None = None,
 ) -> tuple[list[tuple[str, bytes]], bytes]:
-    """Render all slides to PNGs and bundle them into a ready-to-post ZIP archive."""
+    """Render all slides to PNGs (in-place on original images or editorial cards) and bundle ZIP."""
     rendered: list[tuple[str, bytes]] = []
     total = len(slides)
-    for slide in slides:
+    use_in_place = (
+        source_images is not None
+        and len(source_images) == len(slides)
+        and params.render_mode in {"auto", "in_place"}
+    )
+
+    for idx, slide in enumerate(slides):
         filename = f"slide_{slide.index:02d}.png"
-        png_bytes = render_slide_png(slide, total, params)
+        if use_in_place and slide.regions:
+            png_bytes = render_in_place_slide_png(source_images[idx], slide, params)
+        else:
+            png_bytes = render_slide_png(slide, total, params)
         rendered.append((filename, png_bytes))
 
     zip_buf = io.BytesIO()
