@@ -1,14 +1,13 @@
 """Entry point for the AI News Translator backend bot."""
 
+from ai_news_translator.server import get_greeting, run_server
 
-def get_greeting() -> str:
-    """Return the startup Hello World message."""
-    return "Hello, world! AI News Translator bot is ready."
+__all__ = ["get_greeting", "main"]
 
 
 def main() -> None:
-    """Run the backend application."""
-    print(get_greeting())
+    """Run the backend HTTP server."""
+    run_server()
 
 
 if __name__ == "__main__":
