@@ -16,10 +16,11 @@ from ai_news_translator.instagram import (
     fetch_from_image_urls,
     fetch_slides_from_link,
 )
-from ai_news_translator.models import BatchResult, JobResult, LinkTranslateRequest
+from ai_news_translator.models import BatchResult, JobResult, LineVerification, LinkTranslateRequest, VerifyRequest
 from ai_news_translator.ocr import OcrError
 from ai_news_translator.pipeline import DEFAULT_JOBS_DIR, translate_images
 from ai_news_translator.translator import TranslationError
+from ai_news_translator.verifier import CheckerMode, verify_line
 
 JOB_ID_RE = re.compile(r"^[a-f0-9]{12}$")
 
@@ -133,6 +134,8 @@ def create_app(jobs_dir: Path = DEFAULT_JOBS_DIR) -> FastAPI:
         source_language: str = Form("auto"),
         brand_handle: str | None = Form(None),
         preserve_terms: str = Form(""),
+        verify: bool = Form(False),
+        checker: CheckerMode = Form("auto"),
     ) -> JobResult | BatchResult:
         uploaded = [(f.filename or "slide.png", await f.read()) for f in files]
         langs = [s.strip() for s in target_languages.split(",") if s.strip()]
@@ -145,6 +148,8 @@ def create_app(jobs_dir: Path = DEFAULT_JOBS_DIR) -> FastAPI:
                 brand_handle=brand_handle.strip() if brand_handle and brand_handle.strip() else None,
                 preserve_terms=terms,
                 jobs_dir=jobs_dir,
+                verify=verify,
+                checker=checker,
             )
         except (OcrError, TranslationError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -168,6 +173,21 @@ def create_app(jobs_dir: Path = DEFAULT_JOBS_DIR) -> FastAPI:
                 jobs_dir=jobs_dir,
             )
         except (InstagramFetchError, OcrError, TranslationError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/verify", response_model=LineVerification)
+    def api_verify(req: VerifyRequest) -> LineVerification:
+        try:
+            return verify_line(
+                original_text=req.original_text,
+                translated_text=req.translated_text,
+                target_language=req.target_language,
+                source_language=req.source_language,
+                preserve_terms=req.preserve_terms,
+                checker=req.checker,
+                threshold=req.threshold,
+            )
+        except (TranslationError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/jobs/{job_id}/slides/{slide_number}.png")

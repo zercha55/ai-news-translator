@@ -183,6 +183,38 @@ class TestAiNewsTranslator(unittest.TestCase):
         self.assertTrue(he_complex)
         self.assertTrue(he_rtl)
 
+    def test_verifier_passes_good_translation_and_flags_bad_ones(self) -> None:
+        from ai_news_translator.verifier import verify_line
+
+        orig = "Google's Gemini 4 Carbon code has been stolen in a cyberattack"
+        good_es = "EL CÓDIGO GEMINI 4 CARBON DE GOOGLE HA SIDO ROBADO EN UN CIBERATAQUE"
+        bad_es = "Hoy hace muy buen tiempo en la playa"
+
+        with mock.patch(
+            "ai_news_translator.verifier._run_secondary_check",
+            return_value=(
+                "El código Gemini 4 Carbon de Google fue robado en un ciberataque",
+                "Google's Gemini 4 Carbon code was stolen in a cyberattack",
+                "argos",
+            ),
+        ):
+            ok = verify_line(orig, good_es, target_language="Spanish", source_language="en", checker="argos")
+            self.assertTrue(ok.passed)
+            self.assertGreater(ok.score, 0.75)
+            self.assertEqual(ok.missing_terms, [])
+
+        with mock.patch(
+            "ai_news_translator.verifier._run_secondary_check",
+            return_value=(
+                "El código Gemini 4 Carbon de Google fue robado en un ciberataque",
+                "Today the weather is very nice at the beach",
+                "argos",
+            ),
+        ):
+            bad = verify_line(orig, bad_es, target_language="Spanish", source_language="en", checker="argos")
+            self.assertFalse(bad.passed)
+            self.assertIn("Gemini 4 Carbon", bad.missing_terms)
+
     def test_instagram_shortcode_and_missing_token(self) -> None:
         self.assertEqual(parse_shortcode("https://www.instagram.com/p/C9AbCdEf123/"), "C9AbCdEf123")
         self.assertEqual(parse_shortcode("https://www.instagram.com/evolving.ai/p/XYZ123/"), "XYZ123")

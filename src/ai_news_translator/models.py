@@ -86,6 +86,45 @@ class SlideResult(BaseModel):
     image_url: str
 
 
+class LineVerification(BaseModel):
+    """Cross-engine verification result for a single translated text region."""
+
+    original_text: str
+    primary_text: str
+    secondary_text: str
+    back_translated_text: str | None = None
+    secondary_engine: str
+    cross_similarity: float
+    back_similarity: float
+    score: float
+    missing_terms: list[str] = Field(default_factory=list)
+    passed: bool
+    warnings: list[str] = Field(default_factory=list)
+
+
+class VerificationResult(BaseModel):
+    """Deck-level verification summary comparing primary translation against a second engine."""
+
+    target_language: str
+    secondary_engine: str
+    threshold: float = 0.55
+    average_score: float
+    passed: bool
+    lines: list[LineVerification] = Field(default_factory=list)
+
+
+class VerifyRequest(BaseModel):
+    """Request body for POST /api/verify."""
+
+    original_text: str = Field(..., min_length=1)
+    translated_text: str = Field(..., min_length=1)
+    target_language: str = Field(..., min_length=2)
+    source_language: str = "en"
+    preserve_terms: list[str] = Field(default_factory=list)
+    checker: Literal["auto", "argos", "mint"] = "auto"
+    threshold: float = Field(default=0.55, ge=0.0, le=1.0)
+
+
 class JobResult(BaseModel):
     """Single-language translation output."""
 
@@ -96,6 +135,7 @@ class JobResult(BaseModel):
     slide_count: int
     slides: list[SlideResult]
     zip_download_url: str
+    verification: VerificationResult | None = None
 
 
 class BatchResult(BaseModel):

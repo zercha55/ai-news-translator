@@ -13,6 +13,7 @@ from ai_news_translator.models import BatchResult, JobResult, SlideRegions, Slid
 from ai_news_translator.ocr import extract_slides_parallel, load_images_from_uploads
 from ai_news_translator.renderer import render_deck_parallel
 from ai_news_translator.translator import resolve_folder_code, translate_deck
+from ai_news_translator.verifier import CheckerMode, verify_deck
 
 DEFAULT_JOBS_DIR = Path(
     os.environ.get("AI_NEWS_TRANSLATOR_JOBS_DIR", str(Path(tempfile.gettempdir()) / "ai_news_translator_jobs"))
@@ -24,9 +25,24 @@ def run_job(
     extracted_slides: list[SlideRegions],
     options: TranslateOptions,
     jobs_dir: Path = DEFAULT_JOBS_DIR,
+    verify: bool = False,
+    checker: CheckerMode = "auto",
 ) -> JobResult:
     """Translate already-extracted slides for one language and render in-place PNGs + ZIP."""
     translated_slides, provider = translate_deck(extracted_slides, options)
+
+    verification = (
+        verify_deck(
+            original_slides=extracted_slides,
+            translated_slides=translated_slides,
+            target_language=options.target_language,
+            source_language=options.source_language,
+            preserve_terms=options.preserve_terms,
+            checker=checker,
+        )
+        if verify
+        else None
+    )
 
     job_id = uuid.uuid4().hex[:12]
     job_dir = jobs_dir / job_id
@@ -57,6 +73,7 @@ def run_job(
         slide_count=len(slide_results),
         slides=slide_results,
         zip_download_url=f"/api/jobs/{job_id}/download.zip",
+        verification=verification,
     )
 
 
@@ -67,6 +84,8 @@ def translate_images(
     brand_handle: str | None = None,
     preserve_terms: list[str] | None = None,
     jobs_dir: Path = DEFAULT_JOBS_DIR,
+    verify: bool = False,
+    checker: CheckerMode = "auto",
 ) -> JobResult | BatchResult:
     """Extract text once from uploaded images/ZIP and translate into one or many languages."""
     langs = [lang.strip() for lang in target_languages if lang.strip()]
@@ -85,7 +104,7 @@ def translate_images(
     )
 
     if len(langs) == 1:
-        return run_job(source_images, extracted, base_opts, jobs_dir=jobs_dir)
+        return run_job(source_images, extracted, base_opts, jobs_dir=jobs_dir, verify=verify, checker=checker)
 
     batch_id = uuid.uuid4().hex[:12]
     batch_dir = jobs_dir / batch_id
@@ -102,6 +121,8 @@ def translate_images(
                 extracted,
                 base_opts.model_copy(update={"target_language": lang}),
                 jobs_dir=jobs_dir,
+                verify=verify,
+                checker=checker,
             )
             results.append(res)
             folder = resolve_folder_code(lang)
