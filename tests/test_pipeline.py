@@ -281,6 +281,27 @@ class TestSlideshowPipeline(unittest.TestCase):
                 # Top non-text area must remain untouched
                 self.assertEqual(result_img.getpixel((50, 50)), bg_rgb)
 
+    def test_visual_font_matcher_distinguishes_weights_and_families(self) -> None:
+        from PIL import ImageDraw, ImageFont
+        from ai_news_translator.font_matcher import match_region_font
+
+        for font_path, expect_bold in [
+            ("/usr/share/fonts/opentype/inter/Inter-Black.otf", True),
+            ("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf", False),
+        ]:
+            if not Path(font_path).is_file():
+                continue
+            canvas = Image.new("RGB", (600, 140), (0, 0, 0))
+            draw = ImageDraw.Draw(canvas)
+            font = ImageFont.truetype(font_path, 64)
+            word = "GEMINI"
+            draw.text((40, 30), word, font=font, fill=(255, 255, 255))
+            bbox = canvas.getbbox()
+            self.assertIsNotNone(bbox)
+            match = match_region_font(canvas, [(bbox, word)], (0, 0, 0), (255, 255, 255))
+            self.assertGreater(match.score, 0.55)
+            self.assertEqual(match.is_bold, expect_bold)
+
     def test_unsupported_upload_raises_extraction_error(self) -> None:
         with self.assertRaises(ExtractionError):
             extract_slides_from_uploads([("notes.docx", b"not-supported")])

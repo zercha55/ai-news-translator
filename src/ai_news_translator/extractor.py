@@ -500,14 +500,28 @@ def _group_words_into_regions(words: list[_OcrWord], img_w: int, img_h: int) -> 
             and (mean_conf < 85.0 or y0 < img_h * 0.72)
         )
 
+        line_step = (
+            int(statistics.median(group[i + 1].y0 - group[i].y0 for i in range(len(group) - 1)))
+            if len(group) >= 2
+            else None
+        )
+        word_samples = [
+            ((w.x0, w.y0, w.x1, w.y1), w.text)
+            for ln in group
+            for w in ln.words
+            if w.conf >= 55.0
+        ]
+
         regions.append(
             TextRegion(
                 bbox=(x0, y0, x1, y1),
                 text=merged_text,
                 font_height=font_h,
+                line_step=line_step,
                 align=align,
                 is_all_caps=is_all_caps,
                 is_small_badge=is_small_badge,
+                word_samples=word_samples,
             )
         )
 

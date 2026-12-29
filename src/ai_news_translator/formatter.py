@@ -13,6 +13,13 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from ai_news_translator.extractor import DRAWINGML_NS, SLIDE_XML_PATTERN
+from ai_news_translator.font_matcher import (
+    CJK_BOLD_FONT,
+    CJK_REGULAR_FONT,
+    FontMatch,
+    calibrate_font_size,
+    match_region_font,
+)
 from ai_news_translator.models import (
     PlatformPreset,
     SlideContent,
@@ -22,10 +29,10 @@ from ai_news_translator.models import (
 )
 from ai_news_translator.translator import resolve_language_code
 
-LATIN_BOLD_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-LATIN_REGULAR_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-CJK_BOLD_FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
-CJK_REGULAR_FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+LATIN_BOLD_FONT = "/usr/share/fonts/opentype/inter/Inter-Bold.otf"
+LATIN_REGULAR_FONT = "/usr/share/fonts/opentype/inter/Inter-Regular.otf"
+FALLBACK_BOLD_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+FALLBACK_REGULAR_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 
 CJK_PATTERN = re.compile(r"[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
 
@@ -211,21 +218,22 @@ def render_in_place_slide_png(
     lang_tag = resolve_language_code(params.target_language)
     regions_sorted = sorted(slide.regions, key=lambda r: (r.bbox[1], r.bbox[0]))
 
-    # Step 1: Sample original text/background colors and seamlessly erase each region
-    region_styles: list[tuple[TextRegion, tuple[int, int, int], tuple[int, int, int]]] = []
+    # Step 1: Sample colors, programmatically recognize each region's font, and smoothly erase old text
+    region_styles: list[tuple[TextRegion, tuple[int, int, int], tuple[int, int, int], FontMatch]] = []
     for region in regions_sorted:
         bg_rgb = _sample_region_background(original, region.bbox)
         fg_rgb = _sample_region_text_color(original, region.bbox, bg_rgb)
-        region_styles.append((region, bg_rgb, fg_rgb))
+        font_match = match_region_font(original, region.word_samples, bg_rgb, fg_rgb)
+        region.matched_font = font_match.font_name
+        region_styles.append((region, bg_rgb, fg_rgb, font_match))
 
-        # Only erase a small source badge if we're replacing it with a handle or clearing it
         _erase_region_smoothly(canvas, original, region.bbox, region.font_height)
 
-    # Step 2: Draw translated text into each detected region with auto-fit sizing
+    # Step 2: Draw translated text into each detected region using the matched font & spacing
     draw = ImageDraw.Draw(canvas)
-    safe_margin_x = max(24, int(img_w * 0.045))
+    safe_margin_x = max(24, int(img_w * 0.035))
 
-    for idx, (region, _, fg_rgb) in enumerate(region_styles):
+    for idx, (region, _, fg_rgb, font_match) in enumerate(region_styles):
         text = region.text.strip()
         if not text:
             continue
@@ -235,8 +243,8 @@ def render_in_place_slide_png(
         box_h = max(20, y1 - y0)
 
         # Compute non-overlapping vertical headroom up to next region
-        next_y0 = regions_sorted[idx + 1].bbox[1] - 12 if idx + 1 < len(regions_sorted) else img_h - 16
-        max_h = max(box_h, min(int(box_h * 1.18), max(box_h, next_y0 - y0)))
+        next_y0 = regions_sorted[idx + 1].bbox[1] - 10 if idx + 1 < len(regions_sorted) else img_h - 14
+        max_h = max(box_h, min(int(box_h * 1.15), max(box_h, next_y0 - y0)))
 
         # Compute target horizontal bounds preserving centered vs left-aligned layout
         if region.align == "center":
@@ -244,7 +252,7 @@ def render_in_place_slide_png(
                 draw_x0 = safe_margin_x
                 draw_w = img_w - (safe_margin_x * 2)
             else:
-                expanded_w = min(img_w - (safe_margin_x * 2), max(box_w + region.font_height * 4, int(box_w * 1.35)))
+                expanded_w = min(img_w - (safe_margin_x * 2), max(box_w + region.font_height * 6, int(box_w * 1.6)))
                 center_x = (x0 + x1) // 2
                 draw_x0 = max(safe_margin_x, min(img_w - safe_margin_x - expanded_w, center_x - expanded_w // 2))
                 draw_w = expanded_w
@@ -253,6 +261,11 @@ def render_in_place_slide_png(
             draw_w = max(box_w, img_w - safe_margin_x - draw_x0)
 
         use_cjk = bool(CJK_PATTERN.search(text)) or lang_tag in {"JA", "KO", "ZH"}
+        chosen_font_path = (
+            (CJK_BOLD_FONT if font_match.is_bold else CJK_REGULAR_FONT)
+            if use_cjk and Path(CJK_BOLD_FONT).is_file()
+            else font_match.font_path
+        )
         _draw_fitted_region_text(
             draw=draw,
             text=text,
@@ -262,9 +275,11 @@ def render_in_place_slide_png(
             box_h=box_h,
             max_h=max_h,
             orig_font_h=region.font_height,
+            orig_line_step=region.line_step,
+            font_path=chosen_font_path,
+            tracking_ratio=0.0 if use_cjk else font_match.tracking_ratio,
             align=region.align,
             color=fg_rgb,
-            use_cjk=use_cjk,
         )
 
     buf = io.BytesIO()
@@ -430,40 +445,137 @@ def _draw_fitted_region_text(
     box_h: int,
     max_h: int,
     orig_font_h: int,
+    orig_line_step: int | None,
+    font_path: str,
+    tracking_ratio: float,
     align: str,
     color: tuple[int, int, int],
-    use_cjk: bool,
 ) -> None:
-    """Wrap and auto-size translated text to fit naturally inside its original image box."""
-    # Start slightly above measured capital height so rendered cap-height matches the original font
-    start_size = max(16, int(orig_font_h * 1.18))
-    min_size = max(12, int(orig_font_h * 0.45))
+    """Wrap and render translated text matching the original cap-height, tracking, and line-step."""
+    base_pt = calibrate_font_size(font_path, target_cap_height=orig_font_h, sample_text="H")
+    min_pt = max(12, int(base_pt * 0.50))
+    step_ratio = (orig_line_step / max(1.0, float(orig_font_h))) if orig_line_step else 1.42
+    step_ratio = max(1.15, min(1.85, step_ratio))
 
-    chosen_font = _load_font(start_size, bold=True, use_cjk=use_cjk)
+    chosen_font = ImageFont.truetype(font_path, size=base_pt)
     chosen_lines = [text]
-    chosen_line_h = int(start_size * 1.22)
+    chosen_line_step = int(round(orig_font_h * step_ratio))
+    chosen_cap_h = orig_font_h
+    chosen_track = tracking_ratio * base_pt
 
-    size = start_size
-    while size >= min_size:
-        font = _load_font(size, bold=True, use_cjk=use_cjk)
-        lines = _wrap_text(draw, text, font, box_w)
-        line_h = int(size * 1.24)
-        total_h = len(lines) * line_h
-        chosen_font, chosen_lines, chosen_line_h = font, lines, line_h
-        if total_h <= max_h:
+    size = base_pt
+    while size >= min_pt:
+        font = ImageFont.truetype(font_path, size=size)
+        track_px = tracking_ratio * size
+        lines = _wrap_tracked_text(draw, text, font, box_w, track_px)
+
+        h_bbox = font.getbbox("H")
+        cap_h = max(8, h_bbox[3] - h_bbox[1])
+        line_step = max(cap_h + 4, int(round(cap_h * step_ratio)))
+        # Exact ink span from top of first line's caps to bottom of last line's caps
+        ink_total_h = cap_h + (len(lines) - 1) * line_step
+
+        chosen_font = font
+        chosen_lines = lines
+        chosen_line_step = line_step
+        chosen_cap_h = cap_h
+        chosen_track = track_px
+
+        if ink_total_h <= max_h:
             break
-        size = max(min_size - 1, int(size * 0.92) if size > min_size else min_size - 1)
+        next_size = int(size * 0.94)
+        size = next_size if next_size < size else size - 1
 
-    total_h = len(chosen_lines) * chosen_line_h
-    # Vertically center within original box (or grow slightly downward if max_h > box_h)
-    target_h = max(box_h, min(max_h, total_h))
-    cursor_y = y0 + max(0, (target_h - total_h) // 2)
+    ink_total_h = chosen_cap_h + (len(chosen_lines) - 1) * chosen_line_step
+    target_h = max(box_h, min(max_h, ink_total_h))
+    top_cap_y = y0 + max(0, (target_h - ink_total_h) // 2)
+
+    # Offset by font's top bearing so the visual top of capital letters lands on top_cap_y exactly
+    cap_top_bearing = chosen_font.getbbox("H")[1]
+    cursor_y = top_cap_y
 
     for line in chosen_lines:
-        line_w = _text_width(draw, line, chosen_font)
+        line_w = _tracked_text_width(draw, line, chosen_font, chosen_track)
         draw_x = x0 + max(0, (box_w - line_w) // 2) if align == "center" else x0
-        draw.text((draw_x, cursor_y), line, font=chosen_font, fill=color)
-        cursor_y += chosen_line_h
+        _draw_tracked_text(draw, draw_x, cursor_y - cap_top_bearing, line, chosen_font, color, chosen_track)
+        cursor_y += chosen_line_step
+
+
+def _tracked_text_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    tracking_px: float,
+) -> int:
+    if not text:
+        return 0
+    if abs(tracking_px) < 0.25:
+        return _text_width(draw, text, font)
+    width = 0.0
+    for idx, ch in enumerate(text):
+        width += font.getlength(ch)
+        if idx + 1 < len(text):
+            width += tracking_px
+    return max(0, int(round(width)))
+
+
+def _draw_tracked_text(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    color: tuple[int, int, int],
+    tracking_px: float,
+) -> None:
+    if abs(tracking_px) < 0.25:
+        draw.text((x, y), text, font=font, fill=color)
+        return
+    cursor = float(x)
+    for idx, ch in enumerate(text):
+        draw.text((int(round(cursor)), y), ch, font=font, fill=color)
+        cursor += font.getlength(ch)
+        if idx + 1 < len(text):
+            cursor += tracking_px
+
+
+def _wrap_tracked_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    max_width: int,
+    tracking_px: float,
+) -> list[str]:
+    if not text.strip():
+        return []
+    has_cjk = bool(CJK_PATTERN.search(text))
+    tokens = list(text) if has_cjk else text.split()
+    joiner = "" if has_cjk else " "
+
+    lines: list[str] = []
+    current = ""
+    for token in tokens:
+        candidate = f"{current}{joiner}{token}" if current else token
+        if _tracked_text_width(draw, candidate, font, tracking_px) <= max_width:
+            current = candidate
+            continue
+        if current:
+            lines.append(current)
+            current = ""
+        if _tracked_text_width(draw, token, font, tracking_px) <= max_width:
+            current = token
+        else:
+            chunk = ""
+            for ch in token:
+                if chunk and _tracked_text_width(draw, chunk + ch, font, tracking_px) > max_width:
+                    lines.append(chunk)
+                    chunk = ch
+                else:
+                    chunk += ch
+            current = chunk
+    if current:
+        lines.append(current)
+    return lines
 
 
 def render_deck_zip(
@@ -735,12 +847,12 @@ def _create_gradient_background(
 
 def _load_font(size: int, bold: bool, use_cjk: bool) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = (
-        [CJK_BOLD_FONT, CJK_REGULAR_FONT, LATIN_BOLD_FONT, LATIN_REGULAR_FONT]
+        [CJK_BOLD_FONT, CJK_REGULAR_FONT, LATIN_BOLD_FONT, FALLBACK_BOLD_FONT]
         if use_cjk
         else (
-            [LATIN_BOLD_FONT, LATIN_REGULAR_FONT, CJK_BOLD_FONT]
+            [LATIN_BOLD_FONT, FALLBACK_BOLD_FONT, LATIN_REGULAR_FONT, CJK_BOLD_FONT]
             if bold
-            else [LATIN_REGULAR_FONT, LATIN_BOLD_FONT, CJK_REGULAR_FONT]
+            else [LATIN_REGULAR_FONT, FALLBACK_REGULAR_FONT, LATIN_BOLD_FONT, CJK_REGULAR_FONT]
         )
     )
     for path in candidates:

@@ -52,11 +52,24 @@ class TextRegion(BaseModel):
     )
     text: str = Field(..., description="Full merged text of this visual region.")
     font_height: int = Field(default=36, ge=8, description="Estimated original line height in px.")
+    line_step: int | None = Field(
+        default=None,
+        description="Measured vertical baseline-to-baseline distance between lines in px.",
+    )
     align: Literal["left", "center"] = Field(default="center")
     is_all_caps: bool = Field(default=False)
     is_small_badge: bool = Field(
         default=False,
         description="True for small header logos/watermarks above the main headline.",
+    )
+    word_samples: list[tuple[tuple[int, int, int, int], str]] = Field(
+        default_factory=list,
+        exclude=True,
+        description="Original OCR word boxes used for programmatic visual font recognition.",
+    )
+    matched_font: str | None = Field(
+        default=None,
+        description="Programmatically recognized font name for this region.",
     )
 
 
