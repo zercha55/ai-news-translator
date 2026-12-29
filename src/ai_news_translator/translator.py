@@ -1,4 +1,4 @@
-"""Stage 2: Deck-aware slide translation with pluggable AI providers and offline demo fallback."""
+"""Stage 2: Deck-aware slide translation with free no-key, offline, and AI providers."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 import os
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Protocol
 
@@ -30,47 +31,296 @@ class Translator(Protocol):
         ...
 
 
+_LANGUAGE_ISO_MAP: dict[str, str] = {
+    "auto": "auto",
+    "english": "en",
+    "en": "en",
+    "spanish": "es",
+    "español": "es",
+    "es": "es",
+    "french": "fr",
+    "français": "fr",
+    "fr": "fr",
+    "german": "de",
+    "deutsch": "de",
+    "de": "de",
+    "portuguese": "pt",
+    "português": "pt",
+    "pt": "pt",
+    "japanese": "ja",
+    "日本語": "ja",
+    "ja": "ja",
+    "jp": "ja",
+    "korean": "ko",
+    "한국어": "ko",
+    "ko": "ko",
+    "kr": "ko",
+    "chinese": "zh-CN",
+    "mandarin": "zh-CN",
+    "中文": "zh-CN",
+    "zh": "zh-CN",
+    "zh-cn": "zh-CN",
+    "zh-tw": "zh-TW",
+    "italian": "it",
+    "italiano": "it",
+    "it": "it",
+    "arabic": "ar",
+    "ar": "ar",
+    "hindi": "hi",
+    "hi": "hi",
+    "russian": "ru",
+    "ru": "ru",
+    "turkish": "tr",
+    "tr": "tr",
+    "dutch": "nl",
+    "nl": "nl",
+    "polish": "pl",
+    "pl": "pl",
+    "vietnamese": "vi",
+    "vi": "vi",
+    "indonesian": "id",
+    "id": "id",
+    "thai": "th",
+    "th": "th",
+    "swedish": "sv",
+    "sv": "sv",
+    "ukrainian": "uk",
+    "uk": "uk",
+}
+
+
+def resolve_iso_language(language: str) -> str:
+    """Convert a language name or code to a lowercase ISO code (e.g. 'Spanish' -> 'es')."""
+    cleaned = language.strip().lower()
+    if cleaned in _LANGUAGE_ISO_MAP:
+        return _LANGUAGE_ISO_MAP[cleaned]
+    return cleaned
+
+
 def resolve_language_code(language: str) -> str:
     """Normalize a language name or code to a short uppercase tag for badges."""
-    cleaned = language.strip().lower()
-    mapping = {
-        "english": "EN",
-        "en": "EN",
-        "spanish": "ES",
-        "español": "ES",
-        "es": "ES",
-        "french": "FR",
-        "français": "FR",
-        "fr": "FR",
-        "german": "DE",
-        "deutsch": "DE",
-        "de": "DE",
-        "portuguese": "PT",
-        "português": "PT",
-        "pt": "PT",
-        "japanese": "JA",
-        "日本語": "JA",
-        "ja": "JA",
-        "jp": "JA",
-        "korean": "KO",
-        "한국어": "KO",
-        "ko": "KO",
-        "kr": "KO",
-        "chinese": "ZH",
-        "mandarin": "ZH",
-        "中文": "ZH",
-        "zh": "ZH",
-        "italian": "IT",
-        "italiano": "IT",
-        "it": "IT",
-        "arabic": "AR",
-        "ar": "AR",
-        "hindi": "HI",
-        "hi": "HI",
-    }
-    if cleaned in mapping:
-        return mapping[cleaned]
-    return re.sub(r"[^A-Za-z]", "", cleaned)[:3].upper() or "TR"
+    iso = resolve_iso_language(language)
+    base = iso.split("-", 1)[0]
+    cleaned = re.sub(r"[^A-Za-z]", "", base)[:3].upper()
+    return cleaned or "TR"
+
+
+def _protect_terms(text: str, preserve_terms: list[str]) -> tuple[str, dict[str, str]]:
+    """Replace brand/AI terms with safe tokens before machine translation."""
+    placeholders: dict[str, str] = {}
+    protected = text
+    for i, term in enumerate(sorted(preserve_terms, key=len, reverse=True)):
+        token = f"ZXQTERM{i}ZXQ"
+        pattern = re.compile(re.escape(term), re.IGNORECASE)
+        if pattern.search(protected):
+            protected = pattern.sub(token, protected)
+            placeholders[token] = term
+    return protected, placeholders
+
+
+def _restore_terms(text: str, placeholders: dict[str, str]) -> str:
+    restored = text
+    for token, original_term in placeholders.items():
+        restored = re.sub(re.escape(token), original_term, restored, flags=re.IGNORECASE)
+    return restored
+
+
+class FreeGoogleTranslator:
+    """No-API-key translator using the free Google Translate web endpoint.
+
+    Batches all lines of a deck into a single request per target language to
+    minimize request count and avoid rate limits.
+    """
+
+    provider_name = "google_free"
+    _SEPARATOR = "\n|||SLIDE_LINE|||\n"
+
+    def translate_slides(
+        self,
+        slides: list[SlideContent],
+        params: TranslationParams,
+    ) -> list[SlideContent]:
+        src = resolve_iso_language(params.source_language)
+        dst = resolve_iso_language(params.target_language)
+
+        flat_lines: list[str] = []
+        slots: list[tuple[int, str, int]] = []
+        for s_idx, slide in enumerate(slides):
+            flat_lines.append(slide.headline)
+            slots.append((s_idx, "headline", 0))
+            for b_idx, line in enumerate(slide.body_lines):
+                flat_lines.append(line)
+                slots.append((s_idx, "body", b_idx))
+            if slide.footer_note:
+                flat_lines.append(slide.footer_note)
+                slots.append((s_idx, "footer", 0))
+
+        translated_lines = self._translate_lines(flat_lines, src, dst, params.preserve_terms)
+
+        headlines = [s.headline for s in slides]
+        bodies = [list(s.body_lines) for s in slides]
+        footers = [s.footer_note for s in slides]
+
+        for (s_idx, kind, item_idx), translated in zip(slots, translated_lines):
+            if kind == "headline":
+                headlines[s_idx] = translated
+            elif kind == "body":
+                bodies[s_idx][item_idx] = translated
+            elif kind == "footer":
+                footers[s_idx] = translated
+
+        return [
+            SlideContent(
+                index=slide.index,
+                headline=headlines[i],
+                body_lines=bodies[i],
+                footer_note=footers[i],
+            )
+            for i, slide in enumerate(slides)
+        ]
+
+    def _translate_lines(
+        self,
+        lines: list[str],
+        src: str,
+        dst: str,
+        preserve_terms: list[str],
+    ) -> list[str]:
+        if not lines:
+            return []
+
+        protected_lines: list[str] = []
+        term_maps: list[dict[str, str]] = []
+        for line in lines:
+            p_line, p_map = _protect_terms(line, preserve_terms)
+            protected_lines.append(p_line)
+            term_maps.append(p_map)
+
+        # Try one batched call first to stay gentle on rate limits; fall back per-line if separator shifts.
+        joined = self._SEPARATOR.join(protected_lines)
+        if len(joined) <= 3500:
+            translated_joined = self._call_google_translate(joined, src, dst)
+            parts = [part.strip() for part in re.split(r"\s*\|\|\|\s*SLIDE_LINE\s*\|\|\|\s*", translated_joined)]
+            if len(parts) == len(lines):
+                return [_restore_terms(part, p_map) for part, p_map in zip(parts, term_maps)]
+
+        return [
+            _restore_terms(self._call_google_translate(p_line, src, dst).strip(), p_map)
+            for p_line, p_map in zip(protected_lines, term_maps)
+        ]
+
+    def _call_google_translate(self, text: str, src: str, dst: str) -> str:
+        query = urllib.parse.urlencode(
+            {
+                "client": "gtx",
+                "sl": src,
+                "tl": dst,
+                "dt": "t",
+                "q": text,
+            }
+        )
+        url = f"https://translate.googleapis.com/translate_a/single?{query}"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; ai-news-translator/0.2)"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, json.JSONDecodeError) as exc:
+            raise TranslationError(f"Free Google Translate request failed: {exc}") from exc
+
+        try:
+            return "".join(chunk[0] for chunk in data[0] if chunk and chunk[0])
+        except (IndexError, TypeError) as exc:
+            raise TranslationError("Unexpected response from free Google Translate.") from exc
+
+
+class ArgosTranslator:
+    """Offline local neural translator powered by argostranslate (zero API key)."""
+
+    provider_name = "argos"
+
+    def translate_slides(
+        self,
+        slides: list[SlideContent],
+        params: TranslationParams,
+    ) -> list[SlideContent]:
+        try:
+            import argostranslate.package as argos_pkg
+            import argostranslate.translate as argos_tr
+        except ImportError as exc:
+            raise TranslationError("argostranslate is not installed.") from exc
+
+        src = resolve_iso_language(params.source_language)
+        if src == "auto":
+            src = "en"
+        dst = resolve_iso_language(params.target_language).split("-", 1)[0]
+
+        if src == dst:
+            return slides
+
+        self._ensure_language_package(argos_pkg, argos_tr, src, dst)
+
+        def _tr(text: str) -> str:
+            protected, p_map = _protect_terms(text, params.preserve_terms)
+            translated = argos_tr.translate(protected, src, dst)
+            return _restore_terms(translated, p_map)
+
+        return [
+            SlideContent(
+                index=slide.index,
+                headline=_tr(slide.headline),
+                body_lines=[_tr(line) for line in slide.body_lines],
+                footer_note=_tr(slide.footer_note) if slide.footer_note else None,
+            )
+            for slide in slides
+        ]
+
+    def _ensure_language_package(self, argos_pkg, argos_tr, src: str, dst: str) -> None:
+        installed = argos_tr.get_installed_languages()
+        src_lang = next((lang for lang in installed if lang.code == src), None)
+        if src_lang and any(t.to_lang.code == dst for t in src_lang.translations_from):
+            return
+
+        try:
+            argos_pkg.update_package_index()
+            available = argos_pkg.get_available_packages()
+            match = next(
+                (pkg for pkg in available if pkg.from_code == src and pkg.to_code == dst),
+                None,
+            )
+            if match is None:
+                raise TranslationError(f"No offline Argos language package available for {src} -> {dst}.")
+            argos_pkg.install_from_path(match.download())
+        except TranslationError:
+            raise
+        except Exception as exc:
+            raise TranslationError(f"Failed to install Argos package {src}->{dst}: {exc}") from exc
+
+
+class FallbackTranslator:
+    """Try primary free translator (Google Translate) and fall back to offline Argos if blocked."""
+
+    def __init__(self, primary: Translator, fallback: Translator) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self.provider_name = primary.provider_name
+
+    def translate_slides(
+        self,
+        slides: list[SlideContent],
+        params: TranslationParams,
+    ) -> list[SlideContent]:
+        try:
+            result = self.primary.translate_slides(slides, params)
+            self.provider_name = self.primary.provider_name
+            return result
+        except TranslationError:
+            result = self.fallback.translate_slides(slides, params)
+            self.provider_name = self.fallback.provider_name
+            return result
 
 
 class GeminiTranslator:
@@ -146,12 +396,7 @@ class OpenAITranslator:
 
 
 class DemoTranslator:
-    """Offline translator for local/CI testing without external API keys.
-
-    Applies lightweight phrase translations for common AI-news copy in several
-    languages while honoring `preserve_terms`, and tags any unmapped sentences
-    with the target language code so layout & formatting can be verified end-to-end.
-    """
+    """Offline translator for deterministic unit tests without network or model downloads."""
 
     provider_name = "demo"
 
@@ -231,15 +476,7 @@ class DemoTranslator:
         ]
 
     def _translate_line(self, text: str, lang_code: str, preserve_terms: list[str]) -> str:
-        placeholders: dict[str, str] = {}
-        protected = text
-        for i, term in enumerate(sorted(preserve_terms, key=len, reverse=True)):
-            token = f"__TERM_{i}__"
-            pattern = re.compile(re.escape(term), re.IGNORECASE)
-            if pattern.search(protected):
-                protected = pattern.sub(token, protected)
-                placeholders[token] = term
-
+        protected, placeholders = _protect_terms(text, preserve_terms)
         phrase_map = self._PHRASE_MAPS.get(lang_code, {})
         lowered = protected.strip().lower()
         if lowered in phrase_map:
@@ -254,9 +491,7 @@ class DemoTranslator:
                     matched_any = True
             result = replaced if matched_any else f"[{lang_code}] {replaced}"
 
-        for token, original_term in placeholders.items():
-            result = result.replace(token, original_term)
-        return result
+        return _restore_terms(result, placeholders)
 
 
 def get_translator(provider: str = "auto") -> Translator:
@@ -272,6 +507,10 @@ def get_translator(provider: str = "auto") -> Translator:
         if not openai_key:
             raise TranslationError("OPENAI_API_KEY is not set.")
         return OpenAITranslator(openai_key)
+    if provider == "google_free":
+        return FreeGoogleTranslator()
+    if provider == "argos":
+        return ArgosTranslator()
     if provider == "demo":
         return DemoTranslator()
 
@@ -279,7 +518,7 @@ def get_translator(provider: str = "auto") -> Translator:
         return GeminiTranslator(gemini_key)
     if openai_key:
         return OpenAITranslator(openai_key)
-    return DemoTranslator()
+    return FallbackTranslator(FreeGoogleTranslator(), ArgosTranslator())
 
 
 def active_provider_name() -> str:

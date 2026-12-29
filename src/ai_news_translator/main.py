@@ -78,7 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
     translate_cmd.add_argument(
         "--provider",
         default="auto",
-        choices=["auto", "gemini", "openai", "demo"],
+        choices=["auto", "google_free", "argos", "gemini", "openai", "demo"],
         help="Translation provider.",
     )
 

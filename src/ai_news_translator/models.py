@@ -94,7 +94,7 @@ class TranslationParams(BaseModel):
         default="png_zip",
         description="Output artifact type (social PNG carousel ZIP, translated PPTX, or both).",
     )
-    translator_provider: Literal["auto", "gemini", "openai", "demo"] = Field(
+    translator_provider: Literal["auto", "gemini", "openai", "google_free", "argos", "demo"] = Field(
         default="auto",
         description="Translation provider override ('auto' picks Gemini/OpenAI if configured, else demo).",
     )
@@ -196,4 +196,4 @@ class InstagramTranslateRequest(BaseModel):
     tone: TonePreset = Field(default=TonePreset.SOCIAL_NEWS)
     brand_handle: str | None = Field(default=None)
     preserve_terms: list[str] = Field(default_factory=list)
-    translator_provider: Literal["auto", "gemini", "openai", "demo"] = Field(default="auto")
+    translator_provider: Literal["auto", "gemini", "openai", "google_free", "argos", "demo"] = Field(default="auto")
