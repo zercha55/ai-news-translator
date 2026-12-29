@@ -23,6 +23,27 @@ from ai_news_translator.models import SlideRegions, TextRegion, TranslateOptions
 from ai_news_translator.translator import resolve_folder_code
 
 CJK_RE = re.compile(r"[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+ARABIC_RE = re.compile(r"[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]")
+DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
+
+ARABIC_BOLD_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+ARABIC_REGULAR_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+DEVANAGARI_BOLD_FONT = "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf"
+DEVANAGARI_REGULAR_FONT = "/usr/share/fonts/truetype/freefont/FreeSans.ttf"
+
+
+def _select_script_font(text: str, lang_code: str, matched_path: str, is_bold: bool) -> tuple[str, bool, bool]:
+    """Return (font_path, is_complex_script, is_rtl) so every script renders cleanly without tofu boxes."""
+    if ARABIC_RE.search(text) or lang_code == "ar":
+        cand = ARABIC_BOLD_FONT if is_bold else ARABIC_REGULAR_FONT
+        return (cand if Path(cand).is_file() else matched_path), True, True
+    if DEVANAGARI_RE.search(text) or lang_code == "hi":
+        cand = DEVANAGARI_BOLD_FONT if is_bold else DEVANAGARI_REGULAR_FONT
+        return (cand if Path(cand).is_file() else matched_path), True, False
+    if CJK_RE.search(text) or lang_code in {"ja", "ko", "zh"}:
+        cand = CJK_BOLD_FONT if is_bold else CJK_REGULAR_FONT
+        return (cand if Path(cand).is_file() else matched_path), True, False
+    return matched_path, False, False
 
 
 def render_deck_parallel(
@@ -109,12 +130,7 @@ def render_slide_in_place(
             draw_x0 = max(margin_x, x0)
             draw_w = max(box_w, img_w - margin_x - draw_x0)
 
-        use_cjk = bool(CJK_RE.search(text)) or lang_code in {"ja", "ko", "zh"}
-        font_path = (
-            (CJK_BOLD_FONT if font_match.is_bold else CJK_REGULAR_FONT)
-            if use_cjk and Path(CJK_BOLD_FONT).is_file()
-            else font_match.font_path
-        )
+        font_path, is_complex, is_rtl = _select_script_font(text, lang_code, font_match.font_path, font_match.is_bold)
         _draw_fitted_text(
             draw=draw,
             text=text,
@@ -126,9 +142,10 @@ def render_slide_in_place(
             orig_font_h=reg.font_height,
             orig_line_step=reg.line_step,
             font_path=font_path,
-            tracking_ratio=0.0 if use_cjk else font_match.tracking_ratio,
+            tracking_ratio=0.0 if is_complex else font_match.tracking_ratio,
             align=reg.align,
             color=fg_rgb,
+            is_rtl=is_rtl,
         )
 
     out = io.BytesIO()
@@ -232,6 +249,7 @@ def _draw_fitted_text(
     tracking_ratio: float,
     align: str,
     color: tuple[int, int, int],
+    is_rtl: bool = False,
 ) -> None:
     base_pt = calibrate_font_size(font_path, orig_font_h, "H")
     min_pt = max(12, int(base_pt * 0.50))
@@ -242,7 +260,7 @@ def _draw_fitted_text(
     while size >= min_pt:
         font = load_font(font_path, size)
         track = tracking_ratio * size
-        lines = _wrap_tracked(text, font, box_w, track)
+        lines = _wrap_tracked(text, font, box_w, track, is_rtl=is_rtl)
         hb = font.getbbox("H")
         cap_h = max(8, hb[3] - hb[1])
         step = max(cap_h + 4, int(round(cap_h * step_ratio)))
@@ -260,17 +278,22 @@ def _draw_fitted_text(
     cursor_y = y0 + max(0, (target_h - ink_h) // 2)
 
     for line in lines:
-        lw = _tracked_width(line, font, track)
-        dx = x0 + max(0, (box_w - lw) // 2) if align == "center" else x0
-        _draw_tracked(draw, dx, cursor_y - top_bearing, line, font, color, track)
+        lw = _tracked_width(line, font, track, is_rtl=is_rtl)
+        if align == "center":
+            dx = x0 + max(0, (box_w - lw) // 2)
+        elif is_rtl:
+            dx = x0 + max(0, box_w - lw)
+        else:
+            dx = x0
+        _draw_tracked(draw, dx, cursor_y - top_bearing, line, font, color, track, is_rtl=is_rtl)
         cursor_y += step
 
 
-def _tracked_width(text: str, font: ImageFont.FreeTypeFont, track: float) -> int:
+def _tracked_width(text: str, font: ImageFont.FreeTypeFont, track: float, is_rtl: bool = False) -> int:
     if not text:
         return 0
-    if abs(track) < 0.25:
-        b = font.getbbox(text)
+    if abs(track) < 0.25 or is_rtl:
+        b = font.getbbox(text, direction="rtl" if is_rtl else None)
         return max(0, b[2] - b[0])
     return max(0, int(round(sum(font.getlength(c) for c in text) + track * max(0, len(text) - 1))))
 
@@ -283,9 +306,10 @@ def _draw_tracked(
     font: ImageFont.FreeTypeFont,
     color: tuple[int, int, int],
     track: float,
+    is_rtl: bool = False,
 ) -> None:
-    if abs(track) < 0.25:
-        draw.text((x, y), text, font=font, fill=color)
+    if abs(track) < 0.25 or is_rtl:
+        draw.text((x, y), text, font=font, fill=color, direction="rtl" if is_rtl else None)
         return
     cx = float(x)
     for i, ch in enumerate(text):
@@ -293,34 +317,50 @@ def _draw_tracked(
         cx += font.getlength(ch) + (track if i + 1 < len(text) else 0.0)
 
 
-def _wrap_tracked(text: str, font: ImageFont.FreeTypeFont, max_w: int, track: float) -> list[str]:
+def _wrap_tracked(
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    max_w: int,
+    track: float,
+    is_rtl: bool = False,
+) -> list[str]:
     if not text.strip():
         return []
-    is_cjk = bool(CJK_RE.search(text))
-    tokens = list(text) if is_cjk else text.split()
-    joiner = "" if is_cjk else " "
+    # Korean uses spaces between words; only Chinese/Japanese lack word spaces
+    has_no_space_cjk = bool(re.search(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]", text))
+    if has_no_space_cjk:
+        # Keep ASCII brand words (e.g. GEMINI, GOOGLE) and attached punctuation whole
+        tokens = re.findall(r"[A-Za-z0-9]+(?:['’][A-Za-z0-9]+)?|\s+|.", text)
+        joiner = ""
+    else:
+        tokens = text.split()
+        joiner = " "
 
     lines: list[str] = []
     cur = ""
     for tok in tokens:
+        if has_no_space_cjk and not cur and tok.isspace():
+            continue
         cand = f"{cur}{joiner}{tok}" if cur else tok
-        if _tracked_width(cand, font, track) <= max_w:
+        if _tracked_width(cand, font, track, is_rtl=is_rtl) <= max_w:
             cur = cand
             continue
         if cur:
-            lines.append(cur)
+            lines.append(cur.rstrip())
             cur = ""
-        if _tracked_width(tok, font, track) <= max_w:
+            if has_no_space_cjk and tok.isspace():
+                continue
+        if _tracked_width(tok, font, track, is_rtl=is_rtl) <= max_w:
             cur = tok
         else:
             chunk = ""
             for ch in tok:
-                if chunk and _tracked_width(chunk + ch, font, track) > max_w:
+                if chunk and _tracked_width(chunk + ch, font, track, is_rtl=is_rtl) > max_w:
                     lines.append(chunk)
                     chunk = ch
                 else:
                     chunk += ch
             cur = chunk
-    if cur:
-        lines.append(cur)
+    if cur.strip():
+        lines.append(cur.rstrip())
     return lines
