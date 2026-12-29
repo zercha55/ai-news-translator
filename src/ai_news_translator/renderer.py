@@ -5,52 +5,26 @@ from __future__ import annotations
 import io
 import os
 import re
+import unicodedata
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from ai_news_translator.font_matcher import (
-    CJK_BOLD_FONT,
-    CJK_REGULAR_FONT,
     calibrate_font_size,
     load_font,
     match_region_font,
+    resolve_font_for_text,
 )
 from ai_news_translator.models import SlideRegions, TranslateOptions
-from ai_news_translator.translator import resolve_folder_code
 
-CJK_RE = re.compile(r"[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
-NO_SPACE_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
-ARABIC_RE = re.compile(r"[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]")
-DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
-
-# Keep multi-char Latin words, contiguous Katakana words (e.g. コード, サイバー), and trailing punctuation intact
+# Keep multi-char Latin words, contiguous Katakana words, and single characters with combining marks intact
 NO_SPACE_TOKEN_RE = re.compile(
     r"[A-Za-z0-9]+(?:['’][A-Za-z0-9]+)?|[\u30a0-\u30ff\u30fc]+|\s+|."
 )
 NO_START_CHARS = frozenset("ー、。・」』）】.,!?;:！？")
-
-ARABIC_BOLD_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-ARABIC_REGULAR_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-DEVANAGARI_BOLD_FONT = "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf"
-DEVANAGARI_REGULAR_FONT = "/usr/share/fonts/truetype/freefont/FreeSans.ttf"
-
-
-def _select_script_font(text: str, lang_code: str, matched_path: str, is_bold: bool) -> tuple[str, bool, bool]:
-    """Return (font_path, is_complex_script, is_rtl) based on detected Unicode script."""
-    if ARABIC_RE.search(text) or lang_code == "ar":
-        cand = ARABIC_BOLD_FONT if is_bold else ARABIC_REGULAR_FONT
-        return (cand if Path(cand).is_file() else matched_path), True, True
-    if DEVANAGARI_RE.search(text) or lang_code == "hi":
-        cand = DEVANAGARI_BOLD_FONT if is_bold else DEVANAGARI_REGULAR_FONT
-        return (cand if Path(cand).is_file() else matched_path), True, False
-    if CJK_RE.search(text) or lang_code in {"ja", "ko", "zh"}:
-        cand = CJK_BOLD_FONT if is_bold else CJK_REGULAR_FONT
-        return (cand if Path(cand).is_file() else matched_path), True, False
-    return matched_path, False, False
 
 
 def render_deck_parallel(
@@ -98,7 +72,6 @@ def render_slide_in_place(
         canvas.save(out, format="PNG")
         return out.getvalue()
 
-    lang_code = resolve_folder_code(options.target_language)
     regions_sorted = sorted(slide.regions, key=lambda r: (r.bbox[1], r.bbox[0]))
 
     # 1. Sample colors, visually match fonts, and erase old text cleanly
@@ -116,7 +89,7 @@ def render_slide_in_place(
             bridge_horizontal_divider=(reg.is_small_badge and not reg.text.strip()),
         )
 
-    # 2. Draw translated text using the matched font, exact cap-height, tracking, and line step
+    # 2. Draw translated text using the matched (or dynamically resolved) font & spacing
     draw = ImageDraw.Draw(canvas)
     margin_x = max(24, int(img_w * 0.035))
 
@@ -129,20 +102,16 @@ def render_slide_in_place(
         box_w, box_h = max(40, x1 - x0), max(20, y1 - y0)
         is_single_line = reg.line_step is None and box_h <= reg.font_height * 1.65
 
-        # Keep clean breathing room above any next text region
         next_y0 = regions_sorted[idx + 1].bbox[1] - max(18, reg.font_height // 2) if idx + 1 < len(regions_sorted) else img_h - 14
         if is_single_line:
-            # Allow enough vertical room for tall scripts (e.g. Devanagari/Arabic) without shrinking unnecessarily
             max_h = max(int(box_h * 1.65), min(int(box_h * 2.4), max(box_h, next_y0 - y0)))
         else:
             max_h = max(box_h, min(int(box_h * 1.06), max(box_h, next_y0 - y0)))
 
-        # Compute horizontal drawing bounds
         if reg.align == "center":
             if box_w >= img_w * 0.45:
                 draw_x0, draw_w = margin_x, img_w - margin_x * 2
             else:
-                # Centered short labels can safely expand across the clear center corridor (leaving room for corner UI)
                 clear_margin = max(margin_x, int(img_w * 0.14))
                 max_center_w = img_w - clear_margin * 2
                 cx = (x0 + x1) // 2
@@ -154,8 +123,7 @@ def render_slide_in_place(
             draw_x0 = max(margin_x, x0)
             draw_w = max(box_w, img_w - margin_x - draw_x0)
 
-        font_path, is_complex, is_rtl = _select_script_font(text, lang_code, font_match.font_path, font_match.is_bold)
-        # Keep mild tracking only on simple Latin/Cyrillic; never over-cramp negative tracking
+        font_path, is_complex, is_rtl = resolve_font_for_text(text, font_match.font_path, font_match.is_bold)
         safe_tracking = 0.0 if is_complex else max(-0.035, min(0.08, font_match.tracking_ratio))
 
         _draw_fitted_text(
@@ -400,20 +368,25 @@ def _draw_tracked(
 
 
 def _tokenize_for_wrap(text: str) -> tuple[list[str], str]:
-    """Split text into typography-safe tokens without breaking phonetic runs or dangling prefixes."""
-    if NO_SPACE_CJK_RE.search(text):
+    """Split text into typography-safe tokens without hardcoding language names."""
+    # Detect scripts written without spaces (e.g. Chinese, Japanese, Thai, Lao, Khmer) by long non-ASCII runs
+    words = text.split()
+    longest_non_ascii_run = max(
+        (len(w) for w in words if any(ord(c) >= 0x0E00 for c in w)),
+        default=0,
+    )
+    if longest_non_ascii_run >= 10:
         raw = NO_SPACE_TOKEN_RE.findall(text)
         tokens: list[str] = []
         for tok in raw:
-            # Never start a new line with closing punctuation or prolonged sound marks
-            if tokens and tok in NO_START_CHARS:
+            # Attach combining marks (tone/vowel marks) and closing punctuation to the preceding cluster
+            if tokens and (tok in NO_START_CHARS or (len(tok) == 1 and unicodedata.category(tok).startswith("M"))):
                 tokens[-1] += tok
             else:
                 tokens.append(tok)
         return tokens, ""
 
-    words = text.split()
-    # Bind dangling connector prefixes (e.g. Arabic tatweel 'بـ' + 'GOOGLE' or hyphenated prefixes) to next word
+    # Bind dangling connector prefixes (e.g. tatweel 'بـ' + next word or hyphenated prefixes)
     merged: list[str] = []
     i = 0
     while i < len(words):

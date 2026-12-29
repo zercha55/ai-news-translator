@@ -159,6 +159,30 @@ class TestAiNewsTranslator(unittest.TestCase):
         _bridge_divider_line(img, (120, 30, 180, 50), font_h=20)
         self.assertGreater(img.getpixel((150, 40))[0], 200)
 
+    def test_universal_font_resolver_handles_unseen_scripts(self) -> None:
+        from ai_news_translator.font_matcher import resolve_font_for_text
+
+        inter = "/usr/share/fonts/opentype/inter/Inter-Black.otf"
+        if not Path(inter).is_file():
+            return
+
+        # Greek is covered by Inter -> keeps exact visually matched font
+        el_font, _, el_rtl = resolve_font_for_text("ΚΩΔΙΚΑΣ", inter, is_bold=True)
+        self.assertEqual(el_font, inter)
+        self.assertFalse(el_rtl)
+
+        # Thai is not in Inter -> dynamically resolves a font covering Thai via fontconfig
+        th_font, th_complex, th_rtl = resolve_font_for_text("รหัส", inter, is_bold=True)
+        self.assertNotEqual(th_font, inter)
+        self.assertTrue(th_complex)
+        self.assertFalse(th_rtl)
+
+        # Hebrew -> dynamically resolves font AND auto-detects RTL via unicodedata
+        he_font, he_complex, he_rtl = resolve_font_for_text("הקוד נגנב", inter, is_bold=True)
+        self.assertNotEqual(he_font, inter)
+        self.assertTrue(he_complex)
+        self.assertTrue(he_rtl)
+
     def test_instagram_shortcode_and_missing_token(self) -> None:
         self.assertEqual(parse_shortcode("https://www.instagram.com/p/C9AbCdEf123/"), "C9AbCdEf123")
         self.assertEqual(parse_shortcode("https://www.instagram.com/evolving.ai/p/XYZ123/"), "XYZ123")

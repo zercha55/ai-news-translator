@@ -118,10 +118,9 @@ def _protect(text: str, terms: list[str]) -> tuple[str, dict[str, str]]:
     mapping: dict[str, str] = {}
     out = text
     for i, term in enumerate(all_terms):
-        token = f"ZXQTERM{i}ZXQ"
+        token = f"[9{i + 10}]"
         pat = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE)
         if pat.search(out):
-            # Preserve clean title/brand casing from the original match when restoring
             matched = pat.search(out)
             canonical = term if term in terms else (matched.group(0).title() if matched else term)
             out = pat.sub(token, out)

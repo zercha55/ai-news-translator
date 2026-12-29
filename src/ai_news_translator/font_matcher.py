@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import bisect
+import shutil
 import statistics
+import subprocess
+import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -37,8 +41,6 @@ CANDIDATE_FONT_PATHS: tuple[str, ...] = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
 )
 
-CJK_BOLD_FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
-CJK_REGULAR_FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
 NORM_H = 28
 
 
@@ -49,6 +51,75 @@ class FontMatch:
     score: float
     tracking_ratio: float
     is_bold: bool
+
+
+@lru_cache(maxsize=64)
+def _font_charset_ranges(font_path: str) -> tuple[list[int], list[int]]:
+    """Return sorted (starts, ends) Unicode codepoint ranges supported by font_path via fc-query."""
+    if not shutil.which("fc-query") or not Path(font_path).is_file():
+        return [], []
+    proc = subprocess.run(["fc-query", "-f", "%{charset}\n", font_path], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return [], []
+    starts: list[int] = []
+    ends: list[int] = []
+    for tok in proc.stdout.split():
+        if "-" in tok:
+            a, b = tok.split("-", 1)
+            starts.append(int(a, 16))
+            ends.append(int(b, 16))
+        else:
+            v = int(tok, 16)
+            starts.append(v)
+            ends.append(v)
+    return starts, ends
+
+
+def _missing_codepoints(font_path: str, text: str) -> list[int]:
+    starts, ends = _font_charset_ranges(font_path)
+    if not starts:
+        return []
+    missing: list[int] = []
+    for cp in {ord(c) for c in text if not c.isspace() and ord(c) > 0x7F}:
+        idx = bisect.bisect_right(starts, cp) - 1
+        if idx < 0 or cp > ends[idx]:
+            missing.append(cp)
+    return sorted(missing)
+
+
+@lru_cache(maxsize=128)
+def _fc_match_charset(sample_hex: str, is_bold: bool) -> str | None:
+    """Ask fontconfig dynamically for a sans-serif font covering the given Unicode codepoint."""
+    if not shutil.which("fc-match"):
+        return None
+    weight = "bold" if is_bold else "regular"
+    pattern = f"Noto Sans CJK JP,Noto Sans,sans-serif:charset={sample_hex}:weight={weight}"
+    proc = subprocess.run(["fc-match", "-f", "%{file}\n", pattern], capture_output=True, text=True, check=False)
+    path = proc.stdout.strip()
+    return path if proc.returncode == 0 and path and Path(path).is_file() else None
+
+
+def resolve_font_for_text(text: str, matched_path: str, is_bold: bool) -> tuple[str, bool, bool]:
+    """Programmatically resolve (font_path, is_complex_script, is_rtl) for any Unicode text.
+
+    1. Checks if the visually matched font already covers every non-ASCII glyph in text.
+    2. If any glyph is missing, dynamically queries fontconfig (fc-match) for a matching weight font.
+    3. Detects RTL via Unicode bidirectional class and complex shaping via non-Latin/Cyrillic/Greek check.
+    """
+    is_rtl = any(unicodedata.bidirectional(c) in ("R", "AL") for c in text)
+    is_complex = is_rtl or any(ord(c) >= 0x0590 for c in text)
+
+    missing = _missing_codepoints(matched_path, text)
+    if not missing:
+        return matched_path, is_complex, is_rtl
+
+    # Query fontconfig using up to 3 distinct missing codepoints (sorted by block)
+    for cp in missing[:3]:
+        found = _fc_match_charset(format(cp, "x"), is_bold)
+        if found and len(_missing_codepoints(found, text)) < len(missing):
+            return found, is_complex, is_rtl
+
+    return matched_path, is_complex, is_rtl
 
 
 @lru_cache(maxsize=1)
