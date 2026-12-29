@@ -132,6 +132,33 @@ class TestAiNewsTranslator(unittest.TestCase):
             with zipfile.ZipFile(Path(tmpdir) / batch.batch_id / "batch.zip", "r") as zf:
                 self.assertEqual(sorted(zf.namelist()), ["es/slide_01.png", "fr/slide_01.png", "ja/slide_01.png"])
 
+    def test_general_codename_punctuation_and_wrap_fixes(self) -> None:
+        from ai_news_translator.renderer import _bridge_divider_line, _tokenize_for_wrap
+        from ai_news_translator.translator import _detect_product_codenames, _postprocess_translation
+
+        # Versioned product codenames detected dynamically
+        self.assertEqual(
+            _detect_product_codenames("Google's Gemini 4 Carbon and GPT 5 Turbo code", ["Google", "Gemini", "GPT"]),
+            ["Gemini 4 Carbon", "GPT 5 Turbo"],
+        )
+        # Added trailing period stripped when original had none
+        self.assertEqual(_postprocess_translation("SWIPE FOR MORE", "더 보려면 스와이프하세요.", False), "더 보려면 스와이프하세요")
+        self.assertEqual(_postprocess_translation("Done.", "Listo.", False), "Listo.")
+
+        # Katakana word kept whole and Arabic tatweel prefix bound to next word
+        ja_tokens, _ = _tokenize_for_wrap("コードがサイバー攻撃")
+        self.assertIn("コード", ja_tokens)
+        self.assertIn("サイバー", ja_tokens)
+        ar_tokens, _ = _tokenize_for_wrap("الخاص بـ GOOGLE في")
+        self.assertIn("بـ GOOGLE", ar_tokens)
+
+        # Horizontal divider line automatically reconnected across an erased gap
+        img = Image.new("RGB", (300, 80), (0, 0, 0))
+        ImageDraw.Draw(img).line([(10, 40), (110, 40)], fill=(255, 255, 255), width=2)
+        ImageDraw.Draw(img).line([(190, 40), (290, 40)], fill=(255, 255, 255), width=2)
+        _bridge_divider_line(img, (120, 30, 180, 50), font_h=20)
+        self.assertGreater(img.getpixel((150, 40))[0], 200)
+
     def test_instagram_shortcode_and_missing_token(self) -> None:
         self.assertEqual(parse_shortcode("https://www.instagram.com/p/C9AbCdEf123/"), "C9AbCdEf123")
         self.assertEqual(parse_shortcode("https://www.instagram.com/evolving.ai/p/XYZ123/"), "XYZ123")

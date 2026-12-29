@@ -19,12 +19,19 @@ from ai_news_translator.font_matcher import (
     load_font,
     match_region_font,
 )
-from ai_news_translator.models import SlideRegions, TextRegion, TranslateOptions
+from ai_news_translator.models import SlideRegions, TranslateOptions
 from ai_news_translator.translator import resolve_folder_code
 
 CJK_RE = re.compile(r"[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+NO_SPACE_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
 ARABIC_RE = re.compile(r"[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]")
 DEVANAGARI_RE = re.compile(r"[\u0900-\u097f]")
+
+# Keep multi-char Latin words, contiguous Katakana words (e.g. コード, サイバー), and trailing punctuation intact
+NO_SPACE_TOKEN_RE = re.compile(
+    r"[A-Za-z0-9]+(?:['’][A-Za-z0-9]+)?|[\u30a0-\u30ff\u30fc]+|\s+|."
+)
+NO_START_CHARS = frozenset("ー、。・」』）】.,!?;:！？")
 
 ARABIC_BOLD_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 ARABIC_REGULAR_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
@@ -33,7 +40,7 @@ DEVANAGARI_REGULAR_FONT = "/usr/share/fonts/truetype/freefont/FreeSans.ttf"
 
 
 def _select_script_font(text: str, lang_code: str, matched_path: str, is_bold: bool) -> tuple[str, bool, bool]:
-    """Return (font_path, is_complex_script, is_rtl) so every script renders cleanly without tofu boxes."""
+    """Return (font_path, is_complex_script, is_rtl) based on detected Unicode script."""
     if ARABIC_RE.search(text) or lang_code == "ar":
         cand = ARABIC_BOLD_FONT if is_bold else ARABIC_REGULAR_FONT
         return (cand if Path(cand).is_file() else matched_path), True, True
@@ -102,7 +109,12 @@ def render_slide_in_place(
         font_match = match_region_font(original, reg.word_samples, bg_rgb, fg_rgb)
         reg.matched_font = font_match.font_name
         styles.append((reg, fg_rgb, font_match))
-        _erase_region_fast(canvas, reg.bbox, reg.font_height)
+        _erase_region_fast(
+            canvas,
+            reg.bbox,
+            reg.font_height,
+            bridge_horizontal_divider=(reg.is_small_badge and not reg.text.strip()),
+        )
 
     # 2. Draw translated text using the matched font, exact cap-height, tracking, and line step
     draw = ImageDraw.Draw(canvas)
@@ -115,22 +127,37 @@ def render_slide_in_place(
 
         x0, y0, x1, y1 = reg.bbox
         box_w, box_h = max(40, x1 - x0), max(20, y1 - y0)
-        next_y0 = regions_sorted[idx + 1].bbox[1] - 10 if idx + 1 < len(regions_sorted) else img_h - 14
-        max_h = max(box_h, min(int(box_h * 1.15), max(box_h, next_y0 - y0)))
+        is_single_line = reg.line_step is None and box_h <= reg.font_height * 1.65
 
+        # Keep clean breathing room above any next text region
+        next_y0 = regions_sorted[idx + 1].bbox[1] - max(18, reg.font_height // 2) if idx + 1 < len(regions_sorted) else img_h - 14
+        if is_single_line:
+            # Allow enough vertical room for tall scripts (e.g. Devanagari/Arabic) without shrinking unnecessarily
+            max_h = max(int(box_h * 1.65), min(int(box_h * 2.4), max(box_h, next_y0 - y0)))
+        else:
+            max_h = max(box_h, min(int(box_h * 1.06), max(box_h, next_y0 - y0)))
+
+        # Compute horizontal drawing bounds
         if reg.align == "center":
             if box_w >= img_w * 0.45:
                 draw_x0, draw_w = margin_x, img_w - margin_x * 2
             else:
-                exp_w = min(img_w - margin_x * 2, max(box_w + reg.font_height * 6, int(box_w * 1.6)))
+                # Centered short labels can safely expand across the clear center corridor (leaving room for corner UI)
+                clear_margin = max(margin_x, int(img_w * 0.14))
+                max_center_w = img_w - clear_margin * 2
                 cx = (x0 + x1) // 2
-                draw_x0 = max(margin_x, min(img_w - margin_x - exp_w, cx - exp_w // 2))
+                half_avail = min(cx - clear_margin, (img_w - clear_margin) - cx)
+                exp_w = max(box_w, min(max_center_w, half_avail * 2))
+                draw_x0 = cx - exp_w // 2
                 draw_w = exp_w
         else:
             draw_x0 = max(margin_x, x0)
             draw_w = max(box_w, img_w - margin_x - draw_x0)
 
         font_path, is_complex, is_rtl = _select_script_font(text, lang_code, font_match.font_path, font_match.is_bold)
+        # Keep mild tracking only on simple Latin/Cyrillic; never over-cramp negative tracking
+        safe_tracking = 0.0 if is_complex else max(-0.035, min(0.08, font_match.tracking_ratio))
+
         _draw_fitted_text(
             draw=draw,
             text=text,
@@ -142,10 +169,11 @@ def render_slide_in_place(
             orig_font_h=reg.font_height,
             orig_line_step=reg.line_step,
             font_path=font_path,
-            tracking_ratio=0.0 if is_complex else font_match.tracking_ratio,
+            tracking_ratio=safe_tracking,
             align=reg.align,
             color=fg_rgb,
             is_rtl=is_rtl,
+            prefer_single_line=is_single_line,
         )
 
     out = io.BytesIO()
@@ -193,8 +221,17 @@ def _sample_fg_np(
     return fg
 
 
-def _erase_region_fast(canvas: Image.Image, bbox: tuple[int, int, int, int], font_h: int) -> None:
-    """Erase bbox in ~2ms via NumPy border strips + C-level bilinear vertical gradient."""
+def _erase_region_fast(
+    canvas: Image.Image,
+    bbox: tuple[int, int, int, int],
+    font_h: int,
+    bridge_horizontal_divider: bool = False,
+) -> None:
+    """Erase bbox in ~2ms via NumPy border strips + C-level bilinear vertical gradient.
+
+    When erasing an empty badge sitting on a horizontal divider line, detects matching
+    left/right contrasting rows and smoothly bridges the divider across the gap.
+    """
     img_w, img_h = canvas.size
     pad = max(6, int(font_h * 0.16))
     feather = max(4, min(14, font_h // 4))
@@ -211,13 +248,11 @@ def _erase_region_fast(canvas: Image.Image, bbox: tuple[int, int, int, int], fon
     top_strip = np.median(t_slice, axis=0)
     bot_strip = np.median(b_slice, axis=0)
 
-    # Clamp outlier spikes (e.g. thin divider lines) so they never streak vertically
     for strip in (top_strip, bot_strip):
         med = np.median(strip, axis=0)
         outliers = np.abs(strip - med).sum(axis=1) > 90
         strip[outliers] = med
 
-    # Stack 1px top strip + 1px bottom strip and stretch vertically in C
     two_row = np.stack([top_strip, bot_strip], axis=0).clip(0, 255).astype(np.uint8)
     patch = Image.fromarray(two_row, mode="RGB").resize((pw, ph), Image.Resampling.BILINEAR)
 
@@ -233,6 +268,46 @@ def _erase_region_fast(canvas: Image.Image, bbox: tuple[int, int, int, int], fon
         fill=255,
     )
     canvas.paste(patch, (ex0, ey0), mask)
+
+    if bridge_horizontal_divider:
+        _bridge_divider_line(canvas, bbox, font_h)
+
+
+def _bridge_divider_line(canvas: Image.Image, bbox: tuple[int, int, int, int], font_h: int) -> None:
+    """If a horizontal rule/divider exists on both sides of an erased badge, reconnect it cleanly."""
+    img_w, img_h = canvas.size
+    arr = np.asarray(canvas, dtype=np.int16)
+    search_pad_x = max(18, int(font_h * 1.4))
+    left_x = max(0, bbox[0] - search_pad_x)
+    right_x = min(img_w - 1, bbox[2] + search_pad_x)
+    y0 = max(0, bbox[1] - 4)
+    y1 = min(img_h, bbox[3] + 4)
+    if y1 <= y0 or right_x <= left_x:
+        return
+
+    # Scan slightly wider columns on left and right to find where a clean horizontal stroke starts
+    left_strip = arr[y0:y1, max(0, left_x - 8) : max(1, left_x)]
+    right_strip = arr[y0:y1, right_x : min(img_w, right_x + 8)]
+    if left_strip.size == 0 or right_strip.size == 0:
+        return
+
+    l_med = np.median(left_strip, axis=1)  # (h, 3)
+    r_med = np.median(right_strip, axis=1)
+    l_bg = np.median(l_med, axis=0)
+    r_bg = np.median(r_med, axis=0)
+
+    l_contrast = np.abs(l_med - l_bg).sum(axis=1)
+    r_contrast = np.abs(r_med - r_bg).sum(axis=1)
+    lr_diff = np.abs(l_med - r_med).sum(axis=1)
+
+    # A real horizontal divider is high-contrast on both sides AND similar color on both sides
+    divider_rows = np.nonzero((l_contrast > 160) & (r_contrast > 160) & (lr_diff < 120))[0]
+    if 1 <= divider_rows.size <= 8:
+        draw = ImageDraw.Draw(canvas)
+        for dy in divider_rows:
+            rgb = tuple(int((l_med[dy][c] + r_med[dy][c]) * 0.5) for c in range(3))
+            gy = y0 + int(dy)
+            draw.line([(left_x, gy), (right_x, gy)], fill=rgb)
 
 
 def _draw_fitted_text(
@@ -250,10 +325,11 @@ def _draw_fitted_text(
     align: str,
     color: tuple[int, int, int],
     is_rtl: bool = False,
+    prefer_single_line: bool = False,
 ) -> None:
     base_pt = calibrate_font_size(font_path, orig_font_h, "H")
     min_pt = max(12, int(base_pt * 0.50))
-    step_ratio = max(1.15, min(1.85, (orig_line_step / max(1.0, float(orig_font_h))) if orig_line_step else 1.42))
+    step_ratio = max(1.18, min(1.85, (orig_line_step / max(1.0, float(orig_font_h))) if orig_line_step else 1.42))
 
     chosen = None
     size = base_pt
@@ -263,17 +339,23 @@ def _draw_fitted_text(
         lines = _wrap_tracked(text, font, box_w, track, is_rtl=is_rtl)
         hb = font.getbbox("H")
         cap_h = max(8, hb[3] - hb[1])
-        step = max(cap_h + 4, int(round(cap_h * step_ratio)))
-        ink_h = cap_h + (len(lines) - 1) * step
-        chosen = (font, lines, step, cap_h, track, hb[1])
-        if ink_h <= max_h:
+        # Measure actual visual height of the rendered script so tall glyphs (e.g. Devanagari/Arabic) fit cleanly
+        sample_bb = font.getbbox(lines[0], direction="rtl" if is_rtl else None)
+        visual_h = max(cap_h, sample_bb[3] - sample_bb[1])
+        step = max(visual_h + 4, int(round(cap_h * step_ratio)))
+        ink_h = visual_h + (len(lines) - 1) * step
+        chosen = (font, lines, step, visual_h, track, sample_bb[1])
+
+        fits_height = ink_h <= max_h
+        fits_line_pref = (not prefer_single_line) or len(lines) == 1 or size <= int(base_pt * 0.78)
+        if fits_height and fits_line_pref:
             break
         nxt = int(size * 0.94)
         size = nxt if nxt < size else size - 1
 
     assert chosen is not None
-    font, lines, step, cap_h, track, top_bearing = chosen
-    ink_h = cap_h + (len(lines) - 1) * step
+    font, lines, step, visual_h, track, top_bearing = chosen
+    ink_h = visual_h + (len(lines) - 1) * step
     target_h = max(box_h, min(max_h, ink_h))
     cursor_y = y0 + max(0, (target_h - ink_h) // 2)
 
@@ -317,6 +399,34 @@ def _draw_tracked(
         cx += font.getlength(ch) + (track if i + 1 < len(text) else 0.0)
 
 
+def _tokenize_for_wrap(text: str) -> tuple[list[str], str]:
+    """Split text into typography-safe tokens without breaking phonetic runs or dangling prefixes."""
+    if NO_SPACE_CJK_RE.search(text):
+        raw = NO_SPACE_TOKEN_RE.findall(text)
+        tokens: list[str] = []
+        for tok in raw:
+            # Never start a new line with closing punctuation or prolonged sound marks
+            if tokens and tok in NO_START_CHARS:
+                tokens[-1] += tok
+            else:
+                tokens.append(tok)
+        return tokens, ""
+
+    words = text.split()
+    # Bind dangling connector prefixes (e.g. Arabic tatweel 'بـ' + 'GOOGLE' or hyphenated prefixes) to next word
+    merged: list[str] = []
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if i + 1 < len(words) and (w.endswith("\u0640") or w.endswith("-") or (len(w) <= 2 and w.endswith("'"))):
+            merged.append(f"{w} {words[i + 1]}")
+            i += 2
+        else:
+            merged.append(w)
+            i += 1
+    return merged, " "
+
+
 def _wrap_tracked(
     text: str,
     font: ImageFont.FreeTypeFont,
@@ -326,20 +436,13 @@ def _wrap_tracked(
 ) -> list[str]:
     if not text.strip():
         return []
-    # Korean uses spaces between words; only Chinese/Japanese lack word spaces
-    has_no_space_cjk = bool(re.search(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]", text))
-    if has_no_space_cjk:
-        # Keep ASCII brand words (e.g. GEMINI, GOOGLE) and attached punctuation whole
-        tokens = re.findall(r"[A-Za-z0-9]+(?:['’][A-Za-z0-9]+)?|\s+|.", text)
-        joiner = ""
-    else:
-        tokens = text.split()
-        joiner = " "
+    tokens, joiner = _tokenize_for_wrap(text)
+    no_space = joiner == ""
 
     lines: list[str] = []
     cur = ""
     for tok in tokens:
-        if has_no_space_cjk and not cur and tok.isspace():
+        if no_space and not cur and tok.isspace():
             continue
         cand = f"{cur}{joiner}{tok}" if cur else tok
         if _tracked_width(cand, font, track, is_rtl=is_rtl) <= max_w:
@@ -348,7 +451,7 @@ def _wrap_tracked(
         if cur:
             lines.append(cur.rstrip())
             cur = ""
-            if has_no_space_cjk and tok.isspace():
+            if no_space and tok.isspace():
                 continue
         if _tracked_width(tok, font, track, is_rtl=is_rtl) <= max_w:
             cur = tok

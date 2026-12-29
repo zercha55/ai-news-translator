@@ -41,8 +41,19 @@ DEFAULT_PRESERVE_TERMS: tuple[str, ...] = (
     "Perplexity", "Grok", "xAI", "Mistral", "LLM", "AGI",
 )
 
+# Common English function/content words that should NOT be absorbed as product codenames
+_NON_CODENAME_WORDS: frozenset[str] = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "been", "by", "can", "code", "data",
+    "for", "from", "gets", "had", "has", "have", "in", "into", "is", "it", "its",
+    "just", "launches", "model", "models", "new", "news", "now", "of", "on", "or",
+    "out", "releases", "says", "stolen", "that", "the", "this", "to", "update",
+    "was", "were", "will", "with",
+})
+
 _SEP = "\n|||SLIDE_SEP|||\n"
 _SEP_SPLIT_RE = re.compile(r"\s*\|\|\|\s*SLIDE_SEP\s*\|\|\|\s*")
+_TERMINAL_PUNCT_RE = re.compile(r"[.!?\u3002\uff01\uff1f\u0964\u061f]+$")
+_ADDED_PERIOD_RE = re.compile(r"[.\u3002\u0964]+$")
 
 
 class TranslationError(RuntimeError):
@@ -81,15 +92,40 @@ def _effective_terms(user_terms: list[str]) -> list[str]:
     return out
 
 
+def _detect_product_codenames(text: str, base_terms: list[str]) -> list[str]:
+    """Automatically detect multi-word product/version names like 'Gemini 4 Carbon' or 'GPT 5 Turbo'."""
+    if not base_terms:
+        return []
+    brand_alt = "|".join(re.escape(t) for t in sorted(base_terms, key=len, reverse=True))
+    # Match: <Brand> <version token like 4 / 4.5 / v2 / R1> <optional codename word>
+    pattern = re.compile(
+        rf"(?<!\w)(?:{brand_alt})\s+(?:[vVrR]?\d+(?:\.\d+)?)(?:\s+([A-Za-z][A-Za-z0-9-]*))?(?!\w)",
+        re.IGNORECASE,
+    )
+    found: list[str] = []
+    for match in pattern.finditer(text):
+        codename = match.group(1)
+        if codename and codename.lower() not in _NON_CODENAME_WORDS:
+            found.append(match.group(0).strip())
+    return found
+
+
 def _protect(text: str, terms: list[str]) -> tuple[str, dict[str, str]]:
+    """Replace brand names and detected versioned product codenames with safe MT tokens."""
+    dynamic_codenames = _detect_product_codenames(text, terms)
+    all_terms = sorted({*dynamic_codenames, *terms}, key=len, reverse=True)
+
     mapping: dict[str, str] = {}
     out = text
-    for i, term in enumerate(sorted(terms, key=len, reverse=True)):
+    for i, term in enumerate(all_terms):
         token = f"ZXQTERM{i}ZXQ"
         pat = re.compile(rf"(?<!\w){re.escape(term)}(?!\w)", re.IGNORECASE)
         if pat.search(out):
+            # Preserve clean title/brand casing from the original match when restoring
+            matched = pat.search(out)
+            canonical = term if term in terms else (matched.group(0).title() if matched else term)
             out = pat.sub(token, out)
-            mapping[token] = term
+            mapping[token] = canonical
     return out, mapping
 
 
@@ -107,11 +143,16 @@ def _normalize_for_mt(text: str) -> str:
     return text
 
 
-def _apply_case(orig: str, translated: str, force_upper: bool) -> str:
+def _postprocess_translation(orig: str, translated: str, force_upper: bool) -> str:
+    """Match original ALL-CAPS style and avoid spurious periods added by machine translation."""
+    cleaned = translated.strip()
+    if not _TERMINAL_PUNCT_RE.search(orig.strip()):
+        cleaned = _ADDED_PERIOD_RE.sub("", cleaned).strip()
+
     letters = [c for c in orig if c.isalpha()]
     if force_upper or (letters and all(c.isupper() for c in letters)):
-        return translated.upper()
-    return translated
+        cleaned = cleaned.upper()
+    return cleaned
 
 
 def _translate_google_free(slides: list[SlideRegions], options: TranslateOptions) -> list[SlideRegions]:
@@ -154,7 +195,7 @@ def _translate_google_free(slides: list[SlideRegions], options: TranslateOptions
 
     regions_copy = [[r.model_copy() for r in s.regions] for s in slides]
     for (s_idx, r_idx, orig_text, force_upper), tr_text in zip(slots, translated_list):
-        regions_copy[s_idx][r_idx].text = _apply_case(orig_text, tr_text, force_upper)
+        regions_copy[s_idx][r_idx].text = _postprocess_translation(orig_text, tr_text, force_upper)
 
     for regs in regions_copy:
         for reg in regs:
@@ -219,7 +260,7 @@ def _translate_argos(slides: list[SlideRegions], options: TranslateOptions) -> l
             elif src != dst:
                 p_line, p_map = _protect(_normalize_for_mt(copy.text), terms)
                 translated = argos_tr.translate(p_line, src, dst)
-                copy.text = _apply_case(copy.text, _restore(translated, p_map), copy.is_all_caps)
+                copy.text = _postprocess_translation(copy.text, _restore(translated, p_map), copy.is_all_caps)
             new_regs.append(copy)
         out.append(SlideRegions(index=slide.index, regions=new_regs))
     return out
