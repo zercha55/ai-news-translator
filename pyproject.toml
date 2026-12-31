@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-news-translator"
+version = "0.3.0"
+description = "100% free in-place slideshow translator for social media images and Instagram links"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "python-multipart>=0.0.9",
+    "pillow>=10.0",
+    "numpy>=1.26",
+    "pydantic>=2.5",
+]
+
+[project.optional-dependencies]
+offline = ["argostranslate>=1.9"]
+
+[project.scripts]
+ai-news-translator = "ai_news_translator.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
